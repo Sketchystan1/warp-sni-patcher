@@ -17,6 +17,7 @@
 #include <FL/Fl.H>
 #include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Box.H>
+#include <FL/Fl_Check_Button.H>
 #include <FL/Fl_Input.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Text_Display.H>
@@ -272,10 +273,13 @@ struct LogDisplay : public Fl_Text_Display {
 struct MainWindow : public Fl_Double_Window {
     Fl_Box* hint_box = nullptr;
     Button* lang_btn = nullptr;
-    Fl_Box* sni_label = nullptr;
+    Fl_Check_Button* sni_check = nullptr;
     Input* sni_input = nullptr;
-    Fl_Box* reg_label = nullptr;
+    Fl_Check_Button* reg_check = nullptr;
     Input* reg_input = nullptr;
+    Fl_Check_Button* zt_check = nullptr;
+    Input* zt_input = nullptr;
+    Fl_Box* zt_hint = nullptr;
     Button* restore_btn = nullptr;
     Button* patch_btn = nullptr;
     Fl_Box* log_label = nullptr;
@@ -290,8 +294,27 @@ struct MainWindow : public Fl_Double_Window {
     std::string target_path = DEFAULT_TARGET_PATH;
 
     static constexpr int WIN_W = 500;
-    static constexpr int COMPACT_H = 252;
-    static constexpr int EXPANDED_H = 420;
+    static constexpr int COMPACT_H = 316;
+    static constexpr int EXPANDED_H = 484;
+
+    // Dark-themed checkbox row; checked by default (Zero Trust opts out).
+    Fl_Check_Button* make_check(int y) {
+        auto* check = new Fl_Check_Button(16, y, WIN_W - 32, 20, "");
+        check->labelcolor(fl_rgb_color(0xE0, 0xE0, 0xE0));
+        check->labelsize(12);
+        check->selection_color(fl_rgb_color(0xE0, 0xE0, 0xE0));
+        check->value(1);
+        return check;
+    }
+
+    // A checkbox changed: reset the patched badge and re-evaluate field states.
+    void sync_check_state() {
+        if (!busy) {
+            patched = false;
+            patch_btn->copy_label(Tr(STR_PATCH_BTN));
+        }
+        refresh();
+    }
 
     MainWindow(int w, int h, const char* title)
         : Fl_Double_Window(w, h, title) {
@@ -313,12 +336,12 @@ struct MainWindow : public Fl_Double_Window {
             self->refresh();
         }, this);
 
-        // MASQUE SNI Label and Input
-        sni_label = new Fl_Box(16, 66, WIN_W - 32, 20, "");
-        sni_label->box(FL_NO_BOX);
-        sni_label->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-        sni_label->labelcolor(fl_rgb_color(0xE0, 0xE0, 0xE0));
-        sni_label->labelsize(12);
+        // MASQUE SNI checkbox and input
+        sni_check = make_check(66);
+        sni_check->callback([](Fl_Widget*, void* data) {
+            auto* self = static_cast<MainWindow*>(data);
+            self->sync_check_state();
+        }, this);
 
         sni_input = new Input(16, 88, WIN_W - 32, 26);
         sni_input->value(DEFAULT_SNI);
@@ -330,12 +353,12 @@ struct MainWindow : public Fl_Double_Window {
             }
         };
 
-        // Registration API Hostname Label and Input
-        reg_label = new Fl_Box(16, 120, WIN_W - 32, 20, "");
-        reg_label->box(FL_NO_BOX);
-        reg_label->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-        reg_label->labelcolor(fl_rgb_color(0xE0, 0xE0, 0xE0));
-        reg_label->labelsize(12);
+        // Registration API checkbox and input
+        reg_check = make_check(120);
+        reg_check->callback([](Fl_Widget*, void* data) {
+            auto* self = static_cast<MainWindow*>(data);
+            self->sync_check_state();
+        }, this);
 
         reg_input = new Input(16, 142, WIN_W - 32, 26);
         reg_input->value(DEFAULT_REG_SNI);
@@ -347,20 +370,44 @@ struct MainWindow : public Fl_Double_Window {
             }
         };
 
+        // Zero Trust API checkbox, input and hint
+        zt_check = make_check(174);
+        zt_check->value(0);
+        zt_check->callback([](Fl_Widget*, void* data) {
+            auto* self = static_cast<MainWindow*>(data);
+            self->sync_check_state();
+        }, this);
+
+        zt_input = new Input(16, 196, WIN_W - 32, 26);
+        zt_input->on_enter = [this] { start(false); };
+        zt_input->on_change = [this] {
+            if (patched && !busy) {
+                patched = false;
+                patch_btn->copy_label(Tr(STR_PATCH_BTN));
+            }
+        };
+        zt_input->deactivate();
+
+        zt_hint = new Fl_Box(16, 226, WIN_W - 32, 16, "");
+        zt_hint->box(FL_NO_BOX);
+        zt_hint->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+        zt_hint->labelcolor(fl_rgb_color(0x9E, 0x9E, 0x9E));
+        zt_hint->labelsize(12);
+
         // Action Buttons: Restore (secondary) & Patch (primary)
         // Height is 30px (matching Windows UI_BTN_H = 30)
-        restore_btn = new Button(WIN_W - 16 - 130 - 8 - 130, 184, 130, 30, "", false);
+        restore_btn = new Button(WIN_W - 16 - 130 - 8 - 130, 248, 130, 30, "", false);
         restore_btn->callback([](Fl_Widget*, void* data) {
             static_cast<MainWindow*>(data)->start(true);
         }, this);
 
-        patch_btn = new Button(WIN_W - 16 - 130, 184, 130, 30, "", true);
+        patch_btn = new Button(WIN_W - 16 - 130, 248, 130, 30, "", true);
         patch_btn->callback([](Fl_Widget*, void* data) {
             static_cast<MainWindow*>(data)->start(false);
         }, this);
 
         // Monospace Operation Log
-        log_label = new Fl_Box(16, 226, WIN_W - 32, 20, "");
+        log_label = new Fl_Box(16, 290, WIN_W - 32, 20, "");
         log_label->box(FL_NO_BOX);
         log_label->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
         log_label->labelcolor(fl_rgb_color(0xE0, 0xE0, 0xE0));
@@ -368,7 +415,7 @@ struct MainWindow : public Fl_Double_Window {
         log_label->hide();
 
         log_buffer = new Fl_Text_Buffer();
-        log_display = new LogDisplay(16, 248, WIN_W - 32, 156);
+        log_display = new LogDisplay(16, 312, WIN_W - 32, 156);
         log_display->buffer(log_buffer);
         log_display->hide();
 
@@ -415,8 +462,10 @@ struct MainWindow : public Fl_Double_Window {
     void refresh() {
         copy_label(CleanFltkString(Tr(STR_APP_TITLE)).c_str());
         hint_box->copy_label(CleanFltkString(Tr(STR_TIP_HINT)).c_str());
-        sni_label->copy_label(CleanFltkString(Tr(STR_MASQUE_SNI_LABEL)).c_str());
-        reg_label->copy_label(CleanFltkString(Tr(STR_REG_SNI_LABEL)).c_str());
+        sni_check->copy_label(CleanFltkString(Tr(STR_MASQUE_SNI_LABEL)).c_str());
+        reg_check->copy_label(CleanFltkString(Tr(STR_REG_SNI_LABEL)).c_str());
+        zt_check->copy_label(CleanFltkString(Tr(STR_ZT_SNI_LABEL)).c_str());
+        zt_hint->copy_label(CleanFltkString(Tr(STR_ZT_HINT)).c_str());
         log_label->copy_label(CleanFltkString(Tr(STR_LOG_LABEL)).c_str());
         lang_btn->copy_label(I18nIsRussian() ? "РУ ▾" : "EN ▾");
 
@@ -432,12 +481,20 @@ struct MainWindow : public Fl_Double_Window {
             lang_btn->deactivate();
             sni_input->deactivate();
             reg_input->deactivate();
+            zt_input->deactivate();
+            sni_check->deactivate();
+            reg_check->deactivate();
+            zt_check->deactivate();
             restore_btn->deactivate();
             patch_btn->deactivate();
         } else {
             lang_btn->activate();
-            sni_input->activate();
-            reg_input->activate();
+            if (sni_check->value()) sni_input->activate(); else sni_input->deactivate();
+            if (reg_check->value()) reg_input->activate(); else reg_input->deactivate();
+            if (zt_check->value()) zt_input->activate(); else zt_input->deactivate();
+            sni_check->activate();
+            reg_check->activate();
+            zt_check->activate();
             restore_btn->activate();
             patch_btn->activate();
         }
@@ -449,7 +506,7 @@ struct MainWindow : public Fl_Double_Window {
             log_visible = true;
             log_label->show();
             log_display->show();
-            size_range(460, 380, 1200, 1000);
+            size_range(460, 460, 1200, 1000);
             size(WIN_W, EXPANDED_H);
         }
     }
@@ -470,13 +527,19 @@ struct MainWindow : public Fl_Double_Window {
         ensure_log_visible();
         log_buffer->text("");
 
-        std::string sni = sni_input->value() ? sni_input->value() : "";
-        std::string reg = reg_input->value() ? reg_input->value() : "";
+        std::string sni = sni_input->value();
+        std::string reg = reg_input->value();
+        std::string zt = zt_input->value();
 
-        while (!sni.empty() && (sni.front() == ' ' || sni.front() == '\t')) sni.erase(0, 1);
-        while (!sni.empty() && (sni.back() == ' ' || sni.back() == '\t')) sni.pop_back();
-        while (!reg.empty() && (reg.front() == ' ' || reg.front() == '\t')) reg.erase(0, 1);
-        while (!reg.empty() && (reg.back() == ' ' || reg.back() == '\t')) reg.pop_back();
+        auto trim = [](std::string& s) {
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(0, 1);
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        };
+        trim(sni);
+        trim(reg);
+        trim(zt);
+        const auto options = warp::SelectedPatchOptions(target_path,
+            sni_check->value(), sni, reg_check->value(), reg, zt_check->value(), zt);
 
         if (!is_restore && !warp::FileExists(target_path)) {
             append_log(std::string(Tr(STR_LOG_ERR_TARGET_NOT_FOUND)) + "\n    " + target_path + "\n" + Tr(STR_LOG_ERR_CHECK_INSTALL) + "\n");
@@ -496,7 +559,7 @@ struct MainWindow : public Fl_Double_Window {
         restoring = is_restore;
         refresh();
 
-        std::thread([this, is_restore, sni, reg] {
+        std::thread([this, is_restore, options] {
             warp::SetLogCallback([](const char* text, void* user_data) {
                 if (!text || !user_data) return;
                 std::string line(text);
@@ -508,11 +571,7 @@ struct MainWindow : public Fl_Double_Window {
                 }, new std::pair<MainWindow*, std::string>(static_cast<MainWindow*>(user_data), translated));
             }, this);
 
-            warp::PatchOptions opts;
-            opts.target_path = target_path;
-            if (!sni.empty()) opts.masque_host = sni;
-            if (!reg.empty()) opts.reg_api_host = reg;
-            const bool success = warp::RunOperation(opts, is_restore);
+            const bool success = warp::RunOperation(options, is_restore);
             if (!success) {
                 warp::Log("%s", Tr(is_restore ? STR_LOG_ERR_RESTORE_FAILED : STR_LOG_ERR_PATCH_FAILED));
             }
@@ -556,6 +615,9 @@ int RunGui(int argc, char** argv) {
                 window.sni_input->value(argv[++i]);
             } else if ((arg == "--reg-api" || arg == "--registration-host") && i + 1 < argc) {
                 window.reg_input->value(argv[++i]);
+            } else if ((arg == "--zt-api" || arg == "--zt-host") && i + 1 < argc) {
+                window.zt_input->value(argv[++i]);
+                window.zt_check->value(1);
             }
         }
         window.refresh();

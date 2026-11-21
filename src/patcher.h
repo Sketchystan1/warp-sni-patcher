@@ -37,6 +37,7 @@ using Bytes = std::vector<uint8_t>;
 struct PatchOptions {
     std::optional<std::string> masque_host;
     std::optional<std::string> reg_api_host;
+    std::optional<std::string> reg_zt_host;
     std::string target_path = DEFAULT_TARGET_PATH;
 };
 
@@ -55,6 +56,7 @@ struct PatchResult {
 
 // Hostname validation
 void ValidateHostname(const std::string& hostname);
+void ValidatePatchOptions(const PatchOptions& options);
 
 // In-memory inspection & patching
 Inspection InspectBytes(const Bytes& data);
@@ -79,7 +81,7 @@ void SetLogCallback(LogCallback cb, void* user_data);
 #ifdef _WIN32
 BOOL FileExists(const char* path);
 void BuildBackupPath(const char* target, char* backup, size_t backupSize);
-BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni);
+BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni, const char* newZtSni);
 BOOL RunRestore(const char* target);
 BOOL RunInspect(const char* target);
 void UiLog(const char* fmt, ...);

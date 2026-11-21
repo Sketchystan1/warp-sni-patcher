@@ -143,17 +143,25 @@ def build_posix(jobs):
                   f"-DWARP_CAPSTONE_LIBRARY={decoder / 'libcapstone.a'}")
         build(app, jobs, test=False, package=False)
         run("cmake", "--install", app, "--prefix", app / "package")
-        slices.append(app / "package/warp-sni-patcher")
+        slices.append(app / "package/warp-sni-patcher.app/Contents/MacOS/warp-sni-patcher")
     universal = cache / "warp-sni-patcher"
     run(tools / "lipo", "-create", *slices, "-output", universal)
     run(tools / "lipo", universal, "-verify_arch", "x86_64", "arm64")
     mac_package = cache / f"warp-sni-patcher-v{VERSION}-macos.zip"
-    with zipfile.ZipFile(mac_package, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        info = zipfile.ZipInfo("warp-sni-patcher")
+    plist = (app / "generated/Info.plist").read_bytes()
+    executable = universal.read_bytes()
+
+    def zip_entry(bundle, name, data, mode):
+        info = zipfile.ZipInfo(name)
         info.create_system = 3
-        info.external_attr = 0o100755 << 16
+        info.external_attr = mode << 16
         info.compress_type = zipfile.ZIP_DEFLATED
-        bundle.writestr(info, universal.read_bytes())
+        bundle.writestr(info, data)
+
+    with zipfile.ZipFile(mac_package, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        zip_entry(bundle, "warp-sni-patcher.app/Contents/Info.plist", plist, 0o100644)
+        zip_entry(bundle, "warp-sni-patcher.app/Contents/MacOS/warp-sni-patcher",
+                  executable, 0o100755)
     staging = CACHE / "packages"
     staging.mkdir(parents=True, exist_ok=True)
     for package in (linux / f"warp-sni-patcher-v{VERSION}-linux.tar.gz", mac_package):

@@ -67,6 +67,64 @@ def pe_fixture():
     return bytes(data)
 
 
+def elf_fixture(extra_pointer=False):
+    """Small ELF with relocated API pointers and a verified array load."""
+    data = bytearray(0x1000)
+    base = 0x400000
+    ident = b"\x7fELF\x02\x01\x01".ljust(16, b"\0")
+    struct.pack_into("<16sHHIQQQIHHHHHH", data, 0,
+                     ident, 3, 62, 1, base + 0x200, 64, 0xC00, 0, 64, 56, 1, 64, 8, 7)
+    struct.pack_into("<IIQQQQQQ", data, 64, 1, 7, 0, base, base, len(data), len(data), 0x1000)
+    names = b"\0.text\0.rodata\0.data\0.rela.dyn\0.symtab\0.strtab\0.shstrtab\0"
+    data[0xA00:0xA00 + len(names)] = names
+    symbols = b"\0warp_api_client ApiEndpointConfig get_client_inner\0"
+    data[0x980:0x980 + len(symbols)] = symbols
+    for index, (name, kind, flags, offset, size, link, entry) in enumerate((
+        (b"", 0, 0, 0, 0, 0, 0),
+        (b".text", 1, 6, 0x200, 0x180, 0, 0),
+        (b".rodata", 1, 2, 0x400, 0x100, 0, 0),
+        (b".data", 1, 3, 0x600, 0x100, 0, 0),
+        (b".rela.dyn", 4, 0, 0x800, 24 * (7 if extra_pointer else 6), 0, 24),
+        (b".symtab", 2, 0, 0x900, 24, 6, 24),
+        (b".strtab", 3, 0, 0x980, len(symbols), 0, 0),
+        (b".shstrtab", 3, 0, 0xA00, len(names), 0, 0),
+    )):
+        struct.pack_into("<IIQQQQIIQQ", data, 0xC00 + 64 * index,
+                         names.index(name + b"\0"), kind, flags, base + offset if flags else 0,
+                         offset, size, link, 0, 8, entry)
+    struct.pack_into("<IBBHQQ", data, 0x900, 1, 2, 0, 1, base + 0x200, 0x180)
+    for offset, target in ((0x200, 0x600), (0x20B, 0x4C0)):
+        data[offset:offset + 3] = b"\x48\x8d\x05"
+        struct.pack_into("<i", data, offset + 3, target - offset - 7)
+    data[0x207:0x20B] = b"\x48\x8b\x1c\xc8"
+    data[0x212:0x216] = b"\x4c\x8b\x3c\xc8"
+    for index, (offset, host) in enumerate((
+        (0x400, b"api.cloudflareclient.com."),
+        (0x440, b"api.devices.cloudflare.com."),
+        (0x480, b"api.devices.fed.cloudflare.com."),
+    )):
+        data[offset:offset + len(host)] = host
+        struct.pack_into("<Q", data, 0x4C0 + 8 * index, len(host))
+        struct.pack_into("<Q", data, 0x600 + 8 * index, base + offset)
+        struct.pack_into("<QQQ", data, 0x800 + 24 * index, base + 0x600 + 8 * index, 8, base + offset)
+        fat = 0x640 + 24 * index
+        struct.pack_into("<QQQ", data, fat, 0xFFFFFFFFFFFFFFFF, base + offset, len(host))
+        struct.pack_into("<QQQ", data, 0x800 + 24 * (index + 3), base + fat + 8, 8, base + offset)
+        before, after = 0x220 + 0x30 * index, 0x230 + 0x30 * index
+        data[before:before + 2] = b"\x41\xbc"
+        struct.pack_into("<I", data, before + 2, len(host))
+        data[before + 6:before + 9] = b"\x48\x8d\x1d"
+        struct.pack_into("<i", data, before + 9, offset - before - 13)
+        data[after:after + 3] = b"\x48\x8d\x2d"
+        struct.pack_into("<i", data, after + 3, offset - after - 7)
+        data[after + 7:after + 9] = b"\x41\xbc"
+        struct.pack_into("<I", data, after + 9, len(host))
+    if extra_pointer:
+        struct.pack_into("<Q", data, 0x620, base + 0x440)
+        struct.pack_into("<QQQ", data, 0x890, base + 0x620, 8, base + 0x440)
+    return bytes(data)
+
+
 class PatcherTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -140,14 +198,20 @@ class PatcherTests(unittest.TestCase):
     def test_help_and_argument_validation(self):
         out = self.run_cli("--help")
         self.assertIn("inspect|patch|restore", out)
+        self.assertIn("--zt-api", out)
 
         for bad in [
             ("bad-subcommand",),
             ("patch", "--unknown-opt"),
             ("patch", "--sni"),
             ("patch", "--reg-api"),
+            ("patch", "--zt-api"),
+            ("patch", "--zt-api", ""),
+            ("patch", "--zt-api", "--target", "copy.bin"),
             ("restore", "--sni", "example.com"),
             ("inspect", "--sni", "example.com"),
+            ("restore", "--zt-api", "example.com"),
+            ("inspect", "--zt-api", "example.com"),
         ]:
             with self.subTest(args=bad):
                 self.run_cli(*bad, expected=2)
@@ -166,11 +230,12 @@ class PatcherTests(unittest.TestCase):
             target = Path(tmp) / "warp-svc"
             original = pe_fixture()
             target.write_bytes(original)
-            for hostname in ("https://example.com", "bad..host", "-bad.com", "has space"):
-                with self.subTest(hostname=hostname):
-                    self.run_cli("patch", "--target", target, "--sni", hostname, expected=1)
-                    self.assertEqual(target.read_bytes(), original)
-                    self.assertFalse(Path(str(target) + ".bak").exists())
+            for option in ("--sni", "--reg-api", "--zt-api"):
+                for hostname in ("https://example.com", "bad..host", "-bad.com", "has space"):
+                    with self.subTest(option=option, hostname=hostname):
+                        self.run_cli("patch", "--target", target, option, hostname, expected=1)
+                        self.assertEqual(target.read_bytes(), original)
+                        self.assertFalse(Path(str(target) + ".bak").exists())
 
     def test_restore_missing_target(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -262,6 +327,106 @@ class PatcherTests(unittest.TestCase):
 
             self.run_cli("restore", "--target", target)
             self.assertEqual(target.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PE tests")
+    def test_pe_independent_patch_targets(self):
+        for selected in range(1, 8):
+            with self.subTest(selected=selected), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "warp-svc.exe"
+                original = pe_fixture()
+                target.write_bytes(original)
+                expected = bytearray(original)
+                args = []
+                if selected & 1:
+                    hostname = b"speed.cloudflare.com"
+                    args += ["--sni", hostname.decode()]
+                    expected[0x200:0x200 + len(hostname)] = hostname
+                    struct.pack_into("<Q", expected, 0x508, len(hostname))
+                for bit, option, hostname, entries in (
+                    (2, "--reg-api", b"reg.example.com.", [(0x300, 0)]),
+                    (4, "--zt-api", b"zt.example.com.", [(0x380, 1), (0x400, 2)]),
+                ):
+                    if not selected & bit:
+                        continue
+                    args += [option, hostname.decode()]
+                    for offset, index in entries:
+                        expected[offset:offset + 32] = hostname.ljust(32, b"\0")
+                        struct.pack_into("<Q", expected, offset + 48, len(hostname))
+                        struct.pack_into("<Q", expected, 0x580 + 8 * index, len(hostname))
+                self.run_cli("patch", "--target", target, *args)
+                self.assertEqual(target.read_bytes(), bytes(expected))
+                self.assertEqual(Path(str(target) + ".bak").read_bytes(), original)
+                self.run_cli("restore", "--target", target)
+                self.assertEqual(target.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PE tests")
+    def test_pe_zero_trust_repatch_preserves_backup(self):
+        for hostname in ("api.devices.cloudflare.com", "api.devices.fed.cloudflare.com"):
+            with self.subTest(hostname=hostname), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "warp-svc.exe"
+                original = pe_fixture()
+                target.write_bytes(original)
+                backup = Path(str(target) + ".bak")
+                self.run_cli("patch", "--target", target, "--zt-api", hostname)
+                self.assertEqual(backup.read_bytes(), original)
+                for offset, index in ((0x380, 1), (0x400, 2)):
+                    value = (hostname + ".").encode()
+                    self.assertEqual(target.read_bytes()[offset:offset + len(value)], value)
+                    self.assertEqual(struct.unpack_from("<Q", target.read_bytes(), 0x580 + 8 * index)[0], len(value))
+                self.run_cli("patch", "--target", target, "--zt-api", "zt.example.com")
+                self.assertEqual(backup.read_bytes(), original)
+                self.run_cli("restore", "--target", target)
+                self.assertEqual(target.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PE tests")
+    def test_pe_zero_trust_capacity_and_unsafe_arrays(self):
+        unsafe = bytearray(pe_fixture())
+        # A valid consumer/devices array must not excuse an unverified federal
+        # length. The federal fat pointer remains valid, but its array is absent.
+        unsafe[0x580:0x5B0] = b"\0" * 48
+        struct.pack_into("<QQ", unsafe, 0x580, 25, 27)
+        struct.pack_into("<QQ", unsafe, 0x590, 0x140001100, 0x140001180)
+        for original, hostname in ((pe_fixture(), "a" * 29 + ".com"), (bytes(unsafe), "zt.example.com")):
+            with self.subTest(hostname=hostname), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "warp-svc.exe"
+                target.write_bytes(original)
+                self.run_cli("patch", "--target", target, "--zt-api", hostname, expected=1)
+                self.assertEqual(target.read_bytes(), original)
+                self.assertFalse(Path(str(target) + ".bak").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux ELF tests")
+    def test_elf_zero_trust_patch_restore(self):
+        for hostname in ("zt.example.com", "api.devices.cloudflare.com", "a" * 23 + ".com"):
+            with self.subTest(hostname=hostname), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "warp-svc"
+                original = elf_fixture()
+                target.write_bytes(original)
+                expected = bytearray(original)
+                for offset, index, capacity in ((0x440, 1, 27), (0x480, 2, 31)):
+                    value = (hostname + ".").encode()
+                    if len(value) > capacity:
+                        value = hostname.encode()
+                    expected[offset:offset + len(value)] = value
+                    struct.pack_into("<Q", expected, 0x4C0 + 8 * index, len(value))
+                    struct.pack_into("<Q", expected, 0x650 + 24 * index, len(value))
+                    struct.pack_into("<I", expected, 0x222 + 0x30 * index, len(value))
+                    struct.pack_into("<I", expected, 0x239 + 0x30 * index, len(value))
+                self.run_cli("patch", "--target", target, "--zt-api", hostname)
+                self.assertEqual(target.read_bytes(), bytes(expected))
+                self.assertEqual(Path(str(target) + ".bak").read_bytes(), original)
+                self.run_cli("restore", "--target", target)
+                self.assertEqual(target.read_bytes(), original)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux ELF tests")
+    def test_elf_zero_trust_unverified_pointer_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "warp-svc"
+            original = elf_fixture(extra_pointer=True)
+            target.write_bytes(original)
+            out = self.run_cli("patch", "--target", target, "--zt-api", "zt.example.com", expected=1)
+            self.assertIn("unexpected additional Zero Trust endpoint data reference", out)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertFalse(Path(str(target) + ".bak").exists())
 
 
 if __name__ == "__main__":

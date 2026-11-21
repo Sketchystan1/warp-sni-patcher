@@ -2,6 +2,7 @@
 *.exe.*
 build/
 .cache/
+.zcode/
 downloads/
 __pycache__/
 *.pyc

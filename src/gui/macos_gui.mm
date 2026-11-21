@@ -4,6 +4,9 @@
 #include "../i18n.h"
 
 #import <Cocoa/Cocoa.h>
+#include <climits>
+#include <cstring>
+#include <mach-o/dyld.h>
 #include <thread>
 #include <unistd.h>
 
@@ -11,10 +14,53 @@ static NSString* Text(StringId id) {
     return [NSString stringWithUTF8String:Tr(id)];
 }
 
+namespace {
+// Patching the installed daemon needs root. Mirror the Windows UAC relaunch by
+// handing the GUI to osascript with administrator privileges; cancelling the
+// password prompt falls back to the unprivileged window with its own warning.
+bool ElevateGuiIfNeeded(int argc, char** argv, const std::string& target) {
+    if (geteuid() == 0) return false;
+    if (!warp::IsInstalledTarget(target) || !warp::FileExists(target)) return false;
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> executable(size);
+    if (_NSGetExecutablePath(executable.data(), &size) != 0) return false;
+    char resolved[PATH_MAX];
+    if (!realpath(executable.data(), resolved)) return false;
+    auto shell_quote = [](const char* value) {
+        NSString* text = [NSString stringWithUTF8String:value];
+        return [NSString stringWithFormat:@"'%@'",
+            [text stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
+    };
+    NSMutableString* command = [NSMutableString stringWithFormat:@"%@ --gui", shell_quote(resolved)];
+    for (int i = 1; i < argc; ++i) {
+        // Finder's process serial number is not a patcher option.
+        if (std::strncmp(argv[i], "-psn_", 5) != 0)
+            [command appendFormat:@" %@", shell_quote(argv[i])];
+    }
+    NSString* escaped = [command stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\r" withString:@"\\r"];
+    NSString* script = [NSString stringWithFormat:
+        @"do shell script \"%@\" with administrator privileges", escaped];
+    NSTask* task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/osascript";
+    task.arguments = @[@"-e", script];
+    if (![task launchAndReturnError:nil]) return false;
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
+}
+} // namespace
+
 @interface WarpWindowController : NSWindowController <NSWindowDelegate, NSApplicationDelegate, NSTextFieldDelegate>
 @property(strong) NSTextField* target;
+@property(strong) NSButton* sniCheck;
 @property(strong) NSTextField* sni;
+@property(strong) NSButton* regCheck;
 @property(strong) NSTextField* registration;
+@property(strong) NSButton* ztCheck;
+@property(strong) NSTextField* zt;
 @property(strong) NSTextView* log;
 @property(strong) NSButton* patch;
 @property(strong) NSButton* restore;
@@ -26,7 +72,7 @@ static NSString* Text(StringId id) {
 
 @implementation WarpWindowController
 - (instancetype)initWithOptions:(const warp::PatchOptions&)options {
-    NSWindow* window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 600, 420)
+    NSWindow* window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 600, 500)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     self = [super initWithWindow:window];
@@ -38,24 +84,39 @@ static NSString* Text(StringId id) {
     NSView* content = window.contentView;
 
     NSTextField* hint = [NSTextField wrappingLabelWithString:Text(STR_TIP_HINT)];
-    hint.frame = NSMakeRect(20, 347, 560, 55);
+    hint.frame = NSMakeRect(20, 427, 560, 55);
     [content addSubview:hint];
 
-    self.target = [self field:@"Service executable" value:options.target_path.c_str() y:309];
-    self.target.frame = NSMakeRect(190, 309, 298, 24);
+    self.target = [self field:@"Service executable" value:options.target_path.c_str() y:389];
+    self.target.frame = NSMakeRect(190, 389, 298, 24);
     self.target.delegate = self;
     self.target.target = self;
     self.target.action = @selector(refresh);
-    self.browse = [self button:@"Browse…" action:@selector(browseTarget:) x:498 y:308 width:82];
-    self.sni = [self field:Text(STR_MASQUE_SNI_LABEL)
-        value:options.masque_host.value_or("").c_str() y:272];
-    self.registration = [self field:Text(STR_REG_SNI_LABEL)
-        value:options.reg_api_host.value_or("").c_str() y:235];
-    self.restore = [self button:Text(STR_RESTORE_BTN) action:@selector(restoreClicked:) x:366 y:190 width:100];
-    self.patch = [self button:Text(STR_PATCH_BTN) action:@selector(patchClicked:) x:476 y:190 width:104];
+    self.browse = [self button:@"Browse…" action:@selector(browseTarget:) x:498 y:388 width:82];
+
+    self.sniCheck = [self check:Text(STR_MASQUE_SNI_LABEL) y:360];
+    self.sni = [self field:@"" value:options.masque_host.value_or("").c_str() y:332];
+    self.sni.frame = NSMakeRect(20, 332, 560, 24);
+
+    self.regCheck = [self check:Text(STR_REG_SNI_LABEL) y:304];
+    self.registration = [self field:@"" value:options.reg_api_host.value_or("").c_str() y:276];
+    self.registration.frame = NSMakeRect(20, 276, 560, 24);
+
+    self.ztCheck = [self check:Text(STR_ZT_SNI_LABEL) y:248];
+    self.ztCheck.state = NSControlStateValueOff;
+    if (options.reg_zt_host) self.ztCheck.state = NSControlStateValueOn;
+    self.zt = [self field:@"" value:options.reg_zt_host.value_or("").c_str() y:220];
+    self.zt.frame = NSMakeRect(20, 220, 560, 24);
+    NSTextField* ztHint = [NSTextField labelWithString:Text(STR_ZT_HINT)];
+    ztHint.frame = NSMakeRect(20, 202, 560, 14);
+    ztHint.textColor = NSColor.secondaryLabelColor;
+    [content addSubview:ztHint];
+
+    self.restore = [self button:Text(STR_RESTORE_BTN) action:@selector(restoreClicked:) x:366 y:160 width:100];
+    self.patch = [self button:Text(STR_PATCH_BTN) action:@selector(patchClicked:) x:476 y:160 width:104];
     self.patch.keyEquivalent = @"\r";
 
-    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 20, 560, 154)];
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 20, 560, 128)];
     scroll.hasVerticalScroller = YES;
     scroll.borderType = NSBezelBorder;
     self.log = [[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
@@ -71,13 +132,28 @@ static NSString* Text(StringId id) {
 }
 
 - (NSTextField*)field:(NSString*)label value:(const char*)value y:(CGFloat)y {
-    NSTextField* caption = [NSTextField labelWithString:label];
-    caption.frame = NSMakeRect(20, y + 2, 165, 20);
-    [self.window.contentView addSubview:caption];
+    if (label.length > 0) {
+        NSTextField* caption = [NSTextField labelWithString:label];
+        caption.frame = NSMakeRect(20, y + 2, 165, 20);
+        [self.window.contentView addSubview:caption];
+    }
     NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(190, y, 390, 24)];
     field.stringValue = [NSString stringWithUTF8String:value] ?: @"";
     [self.window.contentView addSubview:field];
     return field;
+}
+
+- (NSButton*)check:(NSString*)label y:(CGFloat)y {
+    NSButton* check = [NSButton checkboxWithTitle:label target:self action:@selector(checkChanged:)];
+    check.frame = NSMakeRect(20, y, 560, 18);
+    check.state = NSControlStateValueOn;
+    [self.window.contentView addSubview:check];
+    return check;
+}
+
+- (void)checkChanged:(id)sender {
+    (void)sender;
+    [self refresh];
 }
 
 - (NSButton*)button:(NSString*)title action:(SEL)action x:(CGFloat)x y:(CGFloat)y width:(CGFloat)width {
@@ -89,8 +165,12 @@ static NSString* Text(StringId id) {
 }
 
 - (void)refresh {
-    self.target.enabled = self.sni.enabled = self.registration.enabled = !self.busy;
-    self.browse.enabled = self.patch.enabled = self.restore.enabled = !self.busy;
+    self.target.enabled = self.browse.enabled = !self.busy;
+    self.sniCheck.enabled = self.regCheck.enabled = self.ztCheck.enabled = !self.busy;
+    self.sni.enabled = !self.busy && self.sniCheck.state == NSControlStateValueOn;
+    self.registration.enabled = !self.busy && self.regCheck.state == NSControlStateValueOn;
+    self.zt.enabled = !self.busy && self.ztCheck.state == NSControlStateValueOn;
+    self.patch.enabled = self.restore.enabled = !self.busy;
     self.restore.hidden = !warp::FileExists(warp::BuildBackupPath(self.target.stringValue.UTF8String));
 }
 
@@ -125,13 +205,14 @@ static NSString* Text(StringId id) {
 - (void)start:(BOOL)restore {
     if (self.busy) return;
     self.log.string = @"";
-    warp::PatchOptions options;
-    options.target_path = self.target.stringValue.UTF8String;
     NSCharacterSet* whitespace = NSCharacterSet.whitespaceAndNewlineCharacterSet;
     NSString* sni = [self.sni.stringValue stringByTrimmingCharactersInSet:whitespace];
     NSString* registration = [self.registration.stringValue stringByTrimmingCharactersInSet:whitespace];
-    if (sni.length) options.masque_host = sni.UTF8String;
-    if (registration.length) options.reg_api_host = registration.UTF8String;
+    NSString* zt = [self.zt.stringValue stringByTrimmingCharactersInSet:whitespace];
+    const auto options = warp::SelectedPatchOptions(self.target.stringValue.UTF8String,
+        self.sniCheck.state == NSControlStateValueOn, sni.UTF8String,
+        self.regCheck.state == NSControlStateValueOn, registration.UTF8String,
+        self.ztCheck.state == NSControlStateValueOn, zt.UTF8String);
     if (warp::IsInstalledTarget(options.target_path) && geteuid() != 0) {
         [self appendLog:@"Administrator privileges are required for installed WARP. Quit and launch this executable with sudo and --gui from Terminal, or select a writable copy with Browse."];
         return;
@@ -198,12 +279,14 @@ int RunGui(int argc, char** argv) {
             const std::string arg = argv[i];
             if (arg == "--ru") I18nSetRussian(TRUE);
             else if (arg == "--en") I18nSetRussian(FALSE);
-            else if ((arg == "--target" || arg == "--sni" || arg == "--reg-api") && i + 1 < argc) {
+            else if ((arg == "--target" || arg == "--sni" || arg == "--reg-api" || arg == "--zt-api") && i + 1 < argc) {
                 if (arg == "--target") options.target_path = argv[++i];
                 else if (arg == "--sni") options.masque_host = argv[++i];
-                else options.reg_api_host = argv[++i];
+                else if (arg == "--reg-api") options.reg_api_host = argv[++i];
+                else options.reg_zt_host = argv[++i];
             }
         }
+        if (ElevateGuiIfNeeded(argc, argv, options.target_path)) return 0;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSMenu* menu = [[NSMenu alloc] init];

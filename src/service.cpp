@@ -688,10 +688,7 @@ bool RunOperation(const PatchOptions& options, bool restore) {
     // Reject input before disconnecting an installed service.
     if (!restore) {
         try {
-            if (!options.masque_host && !options.reg_api_host)
-                throw std::runtime_error("Specify at least one hostname to patch.");
-            if (options.masque_host) ValidateHostname(*options.masque_host);
-            if (options.reg_api_host) ValidateHostname(*options.reg_api_host);
+            ValidatePatchOptions(options);
         } catch (const std::exception& e) {
             Log("[!] %s", e.what());
             return false;

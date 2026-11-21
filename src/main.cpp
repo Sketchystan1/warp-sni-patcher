@@ -36,6 +36,7 @@ static void Usage() {
         "  --target FILE      Service executable (default: installed WARP)\n"
         "  --sni HOST         MASQUE hostname (default: speed.cloudflare.com)\n"
         "  --reg-api HOST     API hostname (default: api.devices.cloudflare.com)\n"
+        "  --zt-api HOST      Zero Trust API hostname (patch api.devices endpoints)\n"
         "  --gui              Launch graphical interface\n"
 #if defined(WARP_HAS_CAPSTONE) || defined(WARP_HAS_FLTK)
         "  --licenses         Show bundled dependency notices\n"
@@ -74,13 +75,11 @@ int RunCli(int argc, char** argv) {
     }
 
     PatchOptions options;
-    bool has_sni = false;
-    bool has_reg_api = false;
 
     for (int i = 2; i < argc; ++i) {
         std::string opt = argv[i];
         std::string val;
-        if (opt == "--target" || opt == "--sni" || opt == "--reg-api") {
+        if (opt == "--target" || opt == "--sni" || opt == "--reg-api" || opt == "--zt-api") {
             if (++i >= argc || argv[i][0] == '\0' || std::strncmp(argv[i], "--", 2) == 0) {
                 std::fprintf(stderr, "Missing value for %s\n", opt.c_str());
                 return 2;
@@ -89,13 +88,15 @@ int RunCli(int argc, char** argv) {
         }
 
         if (opt == "--target") options.target_path = val;
-        else if (opt == "--sni") { options.masque_host = val; has_sni = true; }
-        else if (opt == "--reg-api") { options.reg_api_host = val; has_reg_api = true; }
+        else if (opt == "--sni") options.masque_host = val;
+        else if (opt == "--reg-api") options.reg_api_host = val;
+        else if (opt == "--zt-api") options.reg_zt_host = val;
         else if (opt == "--help" || opt == "-h") { Usage(); return 0; }
         else { std::fprintf(stderr, "Unknown option: %s\n", opt.c_str()); return 2; }
     }
 
-    if (action != "patch" && (has_sni || has_reg_api)) {
+    const bool has_hostnames = options.masque_host || options.reg_api_host || options.reg_zt_host;
+    if (action != "patch" && has_hostnames) {
         std::fprintf(stderr, "Hostname options apply only to patch.\n");
         return 2;
     }
@@ -104,7 +105,7 @@ int RunCli(int argc, char** argv) {
         return RunInspect(options.target_path) ? 0 : 1;
     }
 
-    if (action == "patch" && !has_sni && !has_reg_api) {
+    if (action == "patch" && !has_hostnames) {
         options.masque_host = DEFAULT_SNI;
         options.reg_api_host = DEFAULT_REG_SNI;
     }

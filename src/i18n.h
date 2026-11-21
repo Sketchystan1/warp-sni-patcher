@@ -42,6 +42,8 @@ typedef enum {
     STR_TIP_HINT,
     STR_MASQUE_SNI_LABEL,
     STR_REG_SNI_LABEL,
+    STR_ZT_SNI_LABEL,
+    STR_ZT_HINT,
     STR_RESTORE_BTN,
     STR_PATCH_BTN,
     STR_LOG_LABEL,
@@ -133,12 +135,20 @@ inline const I18N_ENTRY g_table[STR_COUNT] = {
         "Заменяет заблокированные имена хостов WARP для восстановления подключения.\nРекомендуется использовать уже заполненные значения. Просто нажмите «Пропатчить»."),
 
     ENTRY(STR_MASQUE_SNI_LABEL,
-        "New MASQUE SNI hostname",
-        "Новое имя хоста MASQUE SNI"),
+        "Patch MASQUE SNI hostname",
+        "Патчить имя хоста MASQUE SNI"),
 
     ENTRY(STR_REG_SNI_LABEL,
-        "New registration API hostname",
-        "Новое имя хоста API регистрации"),
+        "Patch registration API hostname",
+        "Патчить имя хоста API регистрации"),
+
+    ENTRY(STR_ZT_SNI_LABEL,
+        "Patch Zero Trust API hostname",
+        "Патчить имя хоста API Zero Trust"),
+
+    ENTRY(STR_ZT_HINT,
+        "Empty field uses the registration API hostname.",
+        "Пустое поле — имя хоста API регистрации."),
 
     ENTRY(STR_RESTORE_BTN,
         "Restore",

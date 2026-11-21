@@ -471,6 +471,46 @@ bool code_span(const Slice &s, U offset, U size) {
     auto section = s.section(offset);
     return section && section->code() && size <= section->offset + section->size - offset;
 }
+
+std::vector<U> api_code_lengths(const Bytes &b, const Slice &s,
+                               const std::vector<U> &refs, size_t length) {
+    need(refs.size() == 2, "unexpected direct API reference count");
+    std::vector<U> lengths;
+    std::set<int> styles;
+    Decoder decoder(s.arm);
+    for (U r : refs) {
+        if (!s.arm) {
+            if (r >= 6 && code_span(s, r - 6, 15) &&
+                match(b, r - 6, "41 bc ?? ?? ?? ?? 4c 8d 2d ?? ?? ?? ?? eb ??") &&
+                read(b, r - 4, 4) == length && decoder.boundary(b, s, r - 6)) {
+                lengths.push_back(r - 4);
+                styles.insert(1);
+            } else if (code_span(s, r, 18) &&
+                       match(b, r, "48 8d 1d ?? ?? ?? ?? 41 bf ?? ?? ?? ?? e9 ?? ?? ?? ??") &&
+                       read(b, r + 9, 4) == length) {
+                lengths.push_back(r + 9);
+                styles.insert(2);
+            } else
+                need(false, "unrecognized x86 API string/length load");
+        } else {
+            if (code_span(s, r, 16) &&
+                words(b, r, {adrp(26), add(26), exact(0x52800019 | (length << 5)),
+                             {0x14000000, 0xfc000000}})) {
+                lengths.push_back(r + 8);
+                styles.insert(1);
+            } else if (code_span(s, r, 24) &&
+                       words(b, r, {adrp(20), add(20), exact(0x92800016), exact(0x52800039),
+                                    exact(0x52800015 | (length << 5)), {0x14000000, 0xfc000000}})) {
+                lengths.push_back(r + 16);
+                styles.insert(2);
+            } else
+                need(false, "unrecognized ARM API string/length load");
+        }
+    }
+    need(styles.size() == 2, "duplicate API compiler patterns");
+    return lengths;
+}
+
 Layout layout(const Bytes &b, const Slice &s) {
     Layout l;
     l.host = hosts(b, s);
@@ -546,7 +586,7 @@ Layout layout(const Bytes &b, const Slice &s) {
     std::set<U> targets;
     for (const auto &h : l.host)
         targets.insert(h.address);
-    for (size_t i = 0; i < 5; ++i)
+    for (size_t i = 0; i < l.host.size(); ++i)
         for (U delta = 1; delta < l.host[i].text.size(); ++delta)
             targets.insert(l.host[i].address + delta);
     U ptrva = s.address(l.ptr_array), lenva = s.address(l.len_array);
@@ -643,40 +683,7 @@ Layout layout(const Bytes &b, const Slice &s) {
     }
     need(consumed_lengths.size() == 2, "unpaired API length-array references");
     l.reg_refs = refs_to(l.host[4].address);
-    need(l.reg_refs.size() == 2, "unexpected direct API reference count");
-    std::set<int> styles;
-    for (U r : l.reg_refs) {
-        if (!s.arm) {
-            if (r >= 6 && code_span(s, r - 6, 15) &&
-                match(b, r - 6, "41 bc 19 00 00 00 4c 8d 2d ?? ?? ?? ?? eb ??") &&
-                decoder.boundary(b, s, r - 6)) {
-                l.reg_lengths.push_back(r - 4);
-                styles.insert(1);
-            } else if (code_span(s, r, 18) &&
-                       match(b, r, "48 8d 1d ?? ?? ?? ?? 41 bf 19 00 00 00 e9 ?? ?? ?? ??")) {
-                l.reg_lengths.push_back(r + 9);
-                styles.insert(2);
-            } else
-                need(false, "unrecognized x86 API string/length load");
-        } else {
-            if (code_span(s, r, 16) &&
-                words(b, r, {adrp(26), add(26), exact(0x52800339), {0x14000000, 0xfc000000}})) {
-                l.reg_lengths.push_back(r + 8);
-                styles.insert(1);
-            } else if (code_span(s, r, 24) && words(b, r,
-                                                    {adrp(20),
-                                                     add(20),
-                                                     exact(0x92800016),
-                                                     exact(0x52800039),
-                                                     exact(0x52800335),
-                                                     {0x14000000, 0xfc000000}})) {
-                l.reg_lengths.push_back(r + 16);
-                styles.insert(2);
-            } else
-                need(false, "unrecognized ARM API string/length load");
-        }
-    }
-    need(styles.size() == 2, "duplicate API compiler patterns");
+    l.reg_lengths = api_code_lengths(b, s, l.reg_refs, l.host[4].text.size());
     return l;
 }
 Inspection summary(const std::vector<Slice> &ss) {
@@ -690,7 +697,8 @@ Inspection summary(const std::vector<Slice> &ss) {
         "Verified chained pointers and x86_64/arm64 compiler layouts from WARP 2026.8.2110.0.",
         "On macOS the patched daemon receives an ad-hoc signature, replacing Cloudflare's signing identity. "
         "Use the in-daemon tunnel; PacketTunnel's vendor certificate requirement is incompatible.",
-        "Registration replacements over 25 bytes must match an existing devices/federal endpoint."};
+        "Registration replacements over 25 bytes must match an existing devices/federal endpoint "
+        "that the Zero Trust patch leaves unchanged."};
     return i;
 }
 } // namespace
@@ -701,15 +709,16 @@ Inspection inspect_macho(const Bytes &data) {
     return summary(ss);
 }
 PatchResult patch_macho(const Bytes &data, const PatchOptions &options) {
-    if (!options.masque_host && !options.reg_api_host) {
-        need(false, "Neither MASQUE SNI nor Registration API hostname was provided");
-    }
+    ValidatePatchOptions(options);
     if (options.masque_host) {
-        ValidateHostname(*options.masque_host);
         need(options.masque_host->size() <= 30, "MASQUE hostname must fit the shortest 30-byte literal");
     }
-    if (options.reg_api_host)
-        ValidateHostname(*options.reg_api_host);
+    // Dotted Zero Trust replacement; empty when not requested.
+    std::string zt_dotted;
+    if (options.reg_zt_host) {
+        zt_dotted = *options.reg_zt_host;
+        if (zt_dotted.back() != '.') zt_dotted += '.';
+    }
     auto ss = slices(data);
     std::vector<Layout> plans;
     for (const auto &s : ss)
@@ -740,7 +749,10 @@ PatchResult patch_macho(const Bytes &data, const PatchOptions &options) {
             U target = l.host[4].address;
             bool reuse = false;
             for (size_t h = 4; h < 7; ++h)
-                if (replacement == l.host[h].text) {
+                // Reusing a devices/federal slot only works while the Zero Trust
+                // patch leaves that literal alone.
+                if (replacement == l.host[h].text &&
+                    (h == 4 || zt_dotted.empty() || zt_dotted == l.host[h].text)) {
                     target = l.host[h].address;
                     reuse = true;
                     break;
@@ -749,8 +761,12 @@ PatchResult patch_macho(const Bytes &data, const PatchOptions &options) {
             if (!reuse && replacement.size() > 25 && options.reg_api_host->back() != '.' &&
                 options.reg_api_host->size() <= 25)
                 replacement = *options.reg_api_host;
-            need(reuse || replacement.size() <= 25, "registration hostname exceeds the packed "
-                                                    "25-byte slot and is not an existing endpoint");
+            need(reuse || replacement.size() <= 25,
+                 zt_dotted.empty()
+                     ? "registration hostname exceeds the packed 25-byte slot and is not an "
+                       "existing endpoint"
+                     : "registration hostname exceeds the packed 25-byte slot while the Zero "
+                       "Trust endpoints are being replaced");
             if (!reuse)
                 std::copy(replacement.begin(), replacement.end(), out.begin() + l.host[4].offset);
             write(out, l.fat + 8, replacement.size(), 8);
@@ -768,6 +784,69 @@ PatchResult patch_macho(const Bytes &data, const PatchOptions &options) {
                     write(out, p, (read(data, p, 8) & ~U(0xfffffffffULL)) | relative, 8);
                 for (U p : l.reg_refs)
                     retarget(out, data, s, p, target);
+            }
+        }
+        if (options.reg_zt_host) {
+            // All three API variants use the same verified code loads, a fat
+            // pointer, and an entry in the parallel pointer/length arrays.
+            for (size_t h = 5; h < 7; ++h) {
+                const auto &host = l.host[h];
+                // A replacement equal to the endpoint already in the binary is a no-op.
+                if (zt_dotted == host.text) continue;
+                std::string value = zt_dotted;
+                // Keep an undotted hostname if a trailing dot cannot fit the slot.
+                if (value.size() > host.text.size() && options.reg_zt_host->back() != '.' &&
+                    options.reg_zt_host->size() <= host.text.size())
+                    value = *options.reg_zt_host;
+                need(value.size() <= host.text.size(),
+                     "Zero Trust hostname exceeds the packed devices/federal literal");
+                std::vector<U> refs;
+                for (const auto &r : l.refs) {
+                    if (r.target == host.address) refs.push_back(r.offset);
+                    else
+                        need(!(host.address < r.target && r.target - host.address < value.size()),
+                             "a code reference shares an overwritten Zero Trust endpoint prefix");
+                }
+                const auto lengths = api_code_lengths(data, s, refs, host.text.size());
+                U fat = 0;
+                size_t pointers = 0;
+                for (const auto &p : l.pointers) {
+                    if (p.second != host.address) continue;
+                    ++pointers;
+                    if (p.first == l.ptr_array + 8 * (h - 4)) continue;
+                    const auto *sec = s.section(p.first);
+                    need(!fat && sec && !sec->code() && p.first >= sec->offset + 8 &&
+                             p.first + 16 <= sec->offset + sec->size &&
+                             read(data, p.first - 8, 8) == ~U(0) &&
+                             read(data, p.first + 8, 8) == host.text.size() &&
+                             !l.pointers.count(p.first + 8),
+                         "unverified Zero Trust fat-pointer record");
+                    fat = p.first;
+                }
+                need(fat && pointers == 2, "unexpected Zero Trust endpoint data reference count");
+                // Chained pointers into the overwritten prefix must target its start.
+                for (const auto &p : l.pointers)
+                    if (host.address <= p.second && p.second - host.address < value.size())
+                        need(p.second == host.address &&
+                                 (p.first == fat || p.first == l.ptr_array + 8 * (h - 4)),
+                             "unexpected additional Zero Trust endpoint data reference");
+                // Raw absolute pointers into the overwritten prefix are untracked.
+                for (const auto &sec : s.sections) {
+                    if (sec.code() || sec.size < 8) continue;
+                    U v = read(data, sec.offset, 8);
+                    for (U delta = 0; delta <= sec.size - 8; ++delta) {
+                        need(!(host.address <= v && v - host.address < value.size()),
+                             "untracked absolute pointer into a Zero Trust endpoint literal");
+                        if (delta < sec.size - 8)
+                            v = (v >> 8) | (U(data[sec.offset + delta + 8]) << 56);
+                    }
+                }
+                std::copy(value.begin(), value.end(), out.begin() + host.offset);
+                write(out, l.len_array + 8 * (h - 4), value.size(), 8);
+                write(out, fat + 8, value.size(), 8);
+                for (U p : lengths)
+                    if (s.arm) length_arm(out, p, value.size());
+                    else write(out, p, value.size(), 4);
             }
         }
     }

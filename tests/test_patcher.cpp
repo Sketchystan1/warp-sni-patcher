@@ -2,6 +2,7 @@
 #include "../src/service.h"
 #include "../src/i18n.h"
 #include "../src/formats/formats.h"
+#include "../src/gui/gui.h"
 
 #include <cassert>
 #include <cstdio>
@@ -44,6 +45,8 @@ static void TestValidateHostname() {
     warp::ValidateHostname("speed.cloudflare.com");
     warp::ValidateHostname("speed.cloudflare.com.");
     warp::ValidateHostname("api.devices.cloudflare.com");
+    warp::ValidateHostname("api.devices.fed.cloudflare.com");
+    warp::ValidateHostname("api.devices.example.org.");
     warp::ValidateHostname("localhost");
     warp::ValidateHostname("sub-domain.example.org");
 
@@ -62,6 +65,44 @@ static void TestValidateHostname() {
 
     std::string long_domain(254, 'a');
     TEST_THROWS(warp::ValidateHostname(long_domain), std::runtime_error);
+}
+
+static void TestPatchOptionValidation() {
+    std::cout << "[*] Testing patch option validation..." << std::endl;
+
+    warp::PatchOptions none;
+    TEST_THROWS(warp::ValidatePatchOptions(none), std::runtime_error);
+
+    warp::PatchOptions zt_only;
+    zt_only.reg_zt_host = "api.devices.example.org";
+    warp::ValidatePatchOptions(zt_only);
+
+    for (const auto* host : {"", "https://example.com", "bad..host"}) {
+        zt_only.reg_zt_host = host;
+        TEST_THROWS(warp::ValidatePatchOptions(zt_only), std::runtime_error);
+    }
+}
+
+static void TestGuiSelection() {
+    std::cout << "[*] Testing GUI patch selection..." << std::endl;
+
+    for (unsigned selected = 0; selected < 8; ++selected) {
+        const auto options = warp::SelectedPatchOptions("copy.bin",
+            selected & 1, DEFAULT_SNI, selected & 2, DEFAULT_REG_SNI, selected & 4, "");
+        TEST_ASSERT(options.target_path == "copy.bin");
+        TEST_ASSERT(options.masque_host.has_value() == bool(selected & 1));
+        TEST_ASSERT(options.reg_api_host.has_value() == bool(selected & 2));
+        if (selected & 4) TEST_ASSERT(options.reg_zt_host == DEFAULT_REG_SNI);
+        else TEST_ASSERT(!options.reg_zt_host);
+        if (selected) warp::ValidatePatchOptions(options);
+        else TEST_THROWS(warp::ValidatePatchOptions(options), std::runtime_error);
+    }
+    const auto explicit_zt = warp::SelectedPatchOptions("copy.bin",
+        false, "", false, DEFAULT_REG_SNI, true, "zt.example.org");
+    TEST_ASSERT(explicit_zt.reg_zt_host == "zt.example.org");
+    const auto empty_zt = warp::SelectedPatchOptions("copy.bin",
+        true, DEFAULT_SNI, false, "", true, "");
+    TEST_THROWS(warp::ValidatePatchOptions(empty_zt), std::runtime_error);
 }
 
 static void TestFormatDetection() {
@@ -124,6 +165,8 @@ int main(int argc, char** argv) {
     TestFormatDetection();
     TestUtilities();
     TestTranslations();
+    TestPatchOptionValidation();
+    TestGuiSelection();
 
     std::cout << "-------------------------------------------" << std::endl;
     std::cout << "Tests run: " << g_tests_run << ", Failures: " << g_tests_failed << std::endl;

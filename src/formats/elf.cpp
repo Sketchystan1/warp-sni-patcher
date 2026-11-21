@@ -446,7 +446,37 @@ std::set<std::uint64_t> paired_lengths(const Elf& elf, std::uint64_t pointer_arr
     return result;
 }
 
-void patch_registration(const Elf& elf, Bytes& result, const std::string& requested) {
+bool is_pointer_array(const Elf& elf, std::uint64_t address, const std::array<Host, 3>& found) {
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        const auto ref = elf.relocations.find(address + i * 8);
+        if (ref == elf.relocations.end() || ref->second.target != found[i].address) return false;
+    }
+    return true;
+}
+
+std::set<std::uint64_t> api_code_lengths(const Elf& elf, const Host& host) {
+    const auto refs = references(elf, host.address);
+    if (refs.size() != 2) fail("expected two direct API hostname references");
+    std::set<std::uint64_t> offsets;
+    const auto length = static_cast<int>(host.text.size());
+    for (const auto& ref : refs) {
+        const std::vector<int> before{0x41,0xbc,length,0,0,0,0x48,0x8d,0x1d,-1,-1,-1,-1};
+        const std::vector<int> after{0x48,0x8d,0x2d,-1,-1,-1,-1,0x41,0xbc,length,0,0,0};
+        if (ref.offset >= 6 && ref.address >= 6 && matches(elf.bytes, ref.offset - 6, before) &&
+            elf.function_contains(ref.address - 6, before.size(), "ApiEndpointConfig")) {
+            offsets.insert(ref.offset - 4);
+        } else if (matches(elf.bytes, ref.offset, after) &&
+                   elf.function_contains(ref.address, after.size(), "get_client_inner")) {
+            offsets.insert(ref.offset + 9);
+        } else {
+            fail("unrecognized API hostname/length instructions");
+        }
+    }
+    return offsets;
+}
+
+void patch_registration(const Elf& elf, Bytes& result, const std::string& requested,
+                        const std::string* zt_dotted) {
     const auto found = unique_hosts<3>(hosts(elf, registration_names), "registration");
     const auto& consumer = found[0];
     if (requested.empty()) fail("registration hostname is empty");
@@ -455,7 +485,14 @@ void patch_registration(const Elf& elf, Bytes& result, const std::string& reques
     std::uint64_t target = consumer.address;
     bool reuse = false;
     for (const auto& host : found) {
-        if (host.text == replacement) { target = host.address; reuse = target != consumer.address; break; }
+        // Reusing a devices/federal slot only works while the Zero Trust patch
+        // leaves that literal alone (no ZT request, or a matching no-op).
+        const bool zt_keeps = !zt_dotted || &host == &found[0] || *zt_dotted == host.text;
+        if (host.text == replacement && zt_keeps) {
+            target = host.address;
+            reuse = target != consumer.address;
+            break;
+        }
     }
     if (!reuse && replacement.size() > consumer.text.size()) replacement = requested;
     if (!reuse && replacement.size() > consumer.text.size())
@@ -463,21 +500,7 @@ void patch_registration(const Elf& elf, Bytes& result, const std::string& reques
              " bytes or an existing api.devices.cloudflare.com / api.devices.fed.cloudflare.com literal");
 
     const auto refs = references(elf, consumer.address);
-    if (refs.size() != 2) fail("expected two direct registration hostname references");
-    std::set<std::uint64_t> immediate_offsets;
-    for (const auto& ref : refs) {
-        const auto length = static_cast<int>(consumer.text.size());
-        const std::vector<int> before{0x41,0xbc,length,0,0,0,0x48,0x8d,0x1d,-1,-1,-1,-1};
-        const std::vector<int> after{0x48,0x8d,0x2d,-1,-1,-1,-1,0x41,0xbc,length,0,0,0};
-        if (ref.offset >= 6 && ref.address >= 6 && matches(elf.bytes, ref.offset - 6, before) &&
-            elf.function_contains(ref.address - 6, before.size(), "ApiEndpointConfig")) {
-            immediate_offsets.insert(ref.offset - 4);
-        } else if (matches(elf.bytes, ref.offset, after) && elf.function_contains(ref.address, after.size(), "get_client_inner")) {
-            immediate_offsets.insert(ref.offset + 9);
-        } else {
-            fail("unrecognized registration hostname/length instructions");
-        }
-    }
+    const auto immediate_offsets = api_code_lengths(elf, consumer);
 
     std::vector<Relocation> consumer_relocations;
     for (const auto& item : elf.relocations)
@@ -494,12 +517,7 @@ void patch_registration(const Elf& elf, Bytes& result, const std::string& reques
             ++fat_pointers;
             continue;
         }
-        bool array_matches = true;
-        for (std::size_t i = 0; i < found.size(); ++i) {
-            const auto ref = elf.relocations.find(relocation.address + i * 8);
-            if (ref == elf.relocations.end() || ref->second.target != found[i].address) array_matches = false;
-        }
-        if (!array_matches) fail("unrecognized registration data reference");
+        if (!is_pointer_array(elf, relocation.address, found)) fail("unrecognized registration data reference");
         const auto paired = paired_lengths(elf, relocation.address, found);
         length_offsets.insert(paired.begin(), paired.end());
         ++pointer_arrays;
@@ -518,6 +536,56 @@ void patch_registration(const Elf& elf, Bytes& result, const std::string& reques
     }
 }
 
+// Patch the Zero Trust API endpoints (api.devices.cloudflare.com and the
+// federal variant) in place, including their code loads, fat pointers, and
+// parallel pointer/length arrays.
+void patch_zero_trust(const Elf& elf, Bytes& result, const std::string& requested) {
+    const auto found = unique_hosts<3>(hosts(elf, registration_names), "registration");
+    auto replacement = requested;
+    if (replacement.back() != '.') replacement += '.';
+    std::uint64_t pointer_array = 0;
+    for (const auto& item : elf.relocations) {
+        if (!is_pointer_array(elf, item.first, found)) continue;
+        if (pointer_array) fail("ambiguous Zero Trust pointer array");
+        pointer_array = item.first;
+    }
+    if (!pointer_array) fail("Zero Trust pointer array has no verified relocations");
+    const auto length_arrays = paired_lengths(elf, pointer_array, found);
+
+    for (std::size_t k = 1; k < found.size(); ++k) {
+        const auto& host = found[k];
+        if (replacement == host.text) continue;  // already this endpoint; nothing to do
+        auto value = replacement;
+        // Keep an undotted hostname if a trailing dot cannot fit the literal.
+        if (value.size() > host.text.size() && requested.back() != '.' &&
+            requested.size() <= host.text.size())
+            value = requested;
+        if (value.size() > host.text.size())
+            fail("Zero Trust hostname exceeds the packed devices/federal literal; use at most " +
+                 std::to_string(host.text.size()) + " bytes");
+        const auto immediate_offsets = api_code_lengths(elf, host);
+        std::uint64_t fat_length = 0;
+        unsigned pointers = 0;
+        for (const auto& item : elf.relocations) {
+            if (item.second.target != host.address) continue;
+            ++pointers;
+            if (item.first == pointer_array + 8 * k) continue;
+            const auto offset = elf.file_offset(item.first, 16);
+            if (fat_length || !elf.section_at(item.first, 16).data() || offset < 8 ||
+                integer(elf.bytes, offset - 8, 8) != std::numeric_limits<std::uint64_t>::max() ||
+                integer(elf.bytes, offset + 8, 8) != host.text.size())
+                fail("unexpected additional Zero Trust endpoint data reference");
+            fat_length = offset + 8;
+        }
+        if (!fat_length || pointers != 2) fail("unverified Zero Trust endpoint data references");
+        reject_extra_references(elf, {host}, value.size());
+        overwrite(result, host, value);
+        for (const auto offset : immediate_offsets) put(result, offset, value.size(), 4);
+        put(result, fat_length, value.size(), 8);
+        for (const auto base : length_arrays) put(result, base + 8 * k, value.size(), 8);
+    }
+}
+
 } // namespace
 
 Inspection inspect_elf(const Bytes& data) {
@@ -526,14 +594,20 @@ Inspection inspect_elf(const Bytes& data) {
 }
 
 PatchResult patch_elf(const Bytes& data, const PatchOptions& options) {
-    if (!options.masque_host && !options.reg_api_host) {
-        throw std::runtime_error("Neither MASQUE SNI nor Registration API hostname was provided.");
-    }
+    ValidatePatchOptions(options);
     Elf elf(data);
     elf.analyze();
+    std::string zt_dotted;
+    if (options.reg_zt_host) {
+        zt_dotted = *options.reg_zt_host;
+        if (zt_dotted.back() != '.') zt_dotted += '.';
+    }
     PatchResult result{data, inspection(elf)};
     if (options.masque_host) patch_masque(elf, result.bytes, *options.masque_host);
-    if (options.reg_api_host) patch_registration(elf, result.bytes, *options.reg_api_host);
+    if (options.reg_api_host)
+        patch_registration(elf, result.bytes, *options.reg_api_host,
+                           options.reg_zt_host ? &zt_dotted : nullptr);
+    if (options.reg_zt_host) patch_zero_trust(elf, result.bytes, *options.reg_zt_host);
     result.inspection.notes.push_back("Compiler layouts verified in Linux amd64 WARP 2026.8.2100.0 and 2026.8.2110.0; no tunnel connectivity test was performed.");
     return result;
 }

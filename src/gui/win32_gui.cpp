@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 
 /* Common-Controls v6 gives buttons, scrollbars and edits the modern themed
    look. The manifest dependency is merged into the linker-embedded manifest;
@@ -44,18 +45,23 @@ static std::string g_target = DEFAULT_TARGET_PATH;
 #define IDC_PATCH_BTN    1004
 #define IDC_LOG_EDIT     1005
 #define IDC_LANG_BTN     1006
+#define IDC_SNI_CHECK    1007
+#define IDC_REG_CHECK    1008
+#define IDC_ZT_CHECK     1009
+#define IDC_ZT_EDIT      1010
 #define IDM_LANG_EN      2001
 #define IDM_LANG_RU      2002
 
 /* Layout constants (client-relative pixels). */
 #define UI_MARGIN               16
 #define UI_ROW_H                26
+#define UI_CHECK_H              20
 #define UI_BTN_H                30
 #define UI_LANG_BTN_W           56
 #define UI_LANG_BTN_H           24
 #define UI_MIN_WIDTH            460
-#define UI_COMPACT_CLIENT_H     252
-#define UI_EXPANDED_CLIENT_H    396
+#define UI_COMPACT_CLIENT_H     336
+#define UI_EXPANDED_CLIENT_H    480
 
 static HWND g_hMainWindow = NULL;
 static HWND g_hLog = NULL;      /* multiline log edit control */
@@ -64,10 +70,13 @@ static HFONT g_hMonoFont = NULL;/* Consolas, for the log */
 
 /* Child control handles, kept so WM_SIZE can reflow the layout. */
 static HWND g_hHintLabel = NULL;
-static HWND g_hSniLabel = NULL;
+static HWND g_hSniCheck = NULL;
 static HWND g_hSniEdit = NULL;
-static HWND g_hRegSniLabel = NULL;
+static HWND g_hRegCheck = NULL;
 static HWND g_hRegSniEdit = NULL;
+static HWND g_hZtCheck = NULL;
+static HWND g_hZtEdit = NULL;
+static HWND g_hZtHintLabel = NULL;
 static HWND g_hRestoreBtn = NULL;
 static HWND g_hPatchBtn = NULL;
 static HWND g_hLangBtn = NULL;
@@ -185,9 +194,94 @@ static void ApplyAppTheme(HWND hwnd)
         SetWindowTheme(g_hRestoreBtn, exp, NULL);
         SetWindowTheme(g_hPatchBtn, exp, NULL);
         SetWindowTheme(g_hLangBtn, exp, NULL);
+
+        SetWindowTheme(g_hSniCheck, exp, NULL);
+        SetWindowTheme(g_hRegCheck, exp, NULL);
+        SetWindowTheme(g_hZtCheck, exp, NULL);
     }
 
     InvalidateRect(hwnd, NULL, TRUE);
+}
+
+/* Custom-paint dark checkboxes while the native BS_AUTOCHECKBOX control keeps
+   handling clicks, keyboard input, check state and accessibility. */
+static void DrawDarkCheckbox(const NMCUSTOMDRAW* draw)
+{
+    HWND control = draw->hdr.hwndFrom;
+    HDC hdc = draw->hdc;
+    int savedDc = SaveDC(hdc);
+    LRESULT state = SendMessageW(control, BM_GETSTATE, 0, 0);
+    BOOL checked = (state & 3) == BST_CHECKED;
+    BOOL enabled = IsWindowEnabled(control);
+    BOOL pressed = (state & BST_PUSHED) != 0;
+    BOOL hot = (draw->uItemState & CDIS_HOT) != 0;
+    UINT uiState = (UINT)SendMessageW(control, WM_QUERYUISTATE, 0, 0);
+    int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+    int boxSize = MulDiv(14, dpi, 96);
+    if (boxSize > draw->rc.bottom - draw->rc.top - 2)
+        boxSize = draw->rc.bottom - draw->rc.top - 2;
+
+    FillRect(hdc, &draw->rc, g_hWndBrush);
+    RECT box = { draw->rc.left, draw->rc.top + (draw->rc.bottom - draw->rc.top - boxSize) / 2,
+                 draw->rc.left + boxSize, 0 };
+    box.bottom = box.top + boxSize;
+
+    COLORREF fill = DARK_CTLBG;
+    COLORREF border = enabled ? RGB(0x9E, 0x9E, 0x9E) : RGB(0x55, 0x55, 0x55);
+    if (checked)
+    {
+        fill = !enabled ? RGB(0x44, 0x44, 0x44) : pressed ? RGB(0x00, 0x67, 0xB8) :
+               hot ? RGB(0x00, 0x90, 0xF0) : RGB(0x00, 0x78, 0xD4);
+        border = fill;
+    }
+    else if (enabled && (hot || pressed))
+    {
+        fill = pressed ? DARK_BG : RGB(0x33, 0x33, 0x33);
+        border = DARK_TEXT;
+    }
+    SelectObject(hdc, GetStockObject(DC_BRUSH));
+    SelectObject(hdc, GetStockObject(DC_PEN));
+    SetDCBrushColor(hdc, fill);
+    SetDCPenColor(hdc, border);
+    int radius = MulDiv(3, dpi, 96);
+    RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
+
+    if (checked)
+    {
+        HPEN tickPen = CreatePen(PS_SOLID, MulDiv(2, dpi, 96),
+            enabled ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x9E, 0x9E, 0x9E));
+        HGDIOBJ oldPen = SelectObject(hdc, tickPen);
+        POINT tick[] = {
+            { box.left + boxSize * 3 / 14, box.top + boxSize * 7 / 14 },
+            { box.left + boxSize * 6 / 14, box.top + boxSize * 10 / 14 },
+            { box.left + boxSize * 11 / 14, box.top + boxSize * 4 / 14 }
+        };
+        Polyline(hdc, tick, 3);
+        SelectObject(hdc, oldPen);
+        DeleteObject(tickPen);
+    }
+
+    wchar_t text[256];
+    GetWindowTextW(control, text, (int)(sizeof(text) / sizeof(text[0])));
+    HFONT font = (HFONT)SendMessageW(control, WM_GETFONT, 0, 0);
+    if (font) SelectObject(hdc, font);
+    SetTextColor(hdc, enabled ? DARK_TEXT : RGB(0x9E, 0x9E, 0x9E));
+    SetBkMode(hdc, TRANSPARENT);
+    RECT textRect = draw->rc;
+    textRect.left = box.right + MulDiv(6, dpi, 96);
+    UINT textFlags = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
+    if (uiState & UISF_HIDEACCEL) textFlags |= DT_HIDEPREFIX;
+    DrawTextW(hdc, text, -1, &textRect, textFlags);
+
+    if ((state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS))
+    {
+        RECT focusRect = textRect;
+        DrawTextW(hdc, text, -1, &focusRect, (textFlags & ~DT_VCENTER) | DT_CALCRECT);
+        OffsetRect(&focusRect, 0, (textRect.bottom - focusRect.bottom) / 2);
+        InflateRect(&focusRect, 1, 1);
+        DrawFocusRect(hdc, &focusRect);
+    }
+    RestoreDC(hdc, savedDc);
 }
 
 /* Create a font by face name and point size (negative height = point size). */
@@ -244,7 +338,8 @@ static int GetCompactContentHeight(HWND hwnd, int hintW)
 {
     int hintH = MeasureHintHeight(hwnd, hintW);
     int m = UI_MARGIN;
-    int belowHint = 10 + 22 + UI_ROW_H + 12 + 22 + UI_ROW_H + 16 + UI_BTN_H + m;
+    int group = UI_CHECK_H + 4 + UI_ROW_H;
+    int belowHint = 10 + group + 12 + group + 12 + group + 6 + 16 + 16 + UI_BTN_H + m;
     return m + hintH + belowHint;
 }
 
@@ -418,9 +513,7 @@ static void UpdateRestoreButton(HWND hwnd)
 }
 
 typedef struct {
-    char target[MAX_PATH * 2];
-    char sni[256];
-    char regSni[256];
+    warp::PatchOptions options;
     BOOL isRestore;
 } WORKER_PARAMS;
 
@@ -444,11 +537,27 @@ static void SetUiBusy(BOOL busy, BOOL isRestore)
     }
     if (g_hSniEdit)
     {
-        EnableWindow(g_hSniEdit, !busy);
+        EnableWindow(g_hSniEdit, !busy && SendMessageW(g_hSniCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
     }
     if (g_hRegSniEdit)
     {
-        EnableWindow(g_hRegSniEdit, !busy);
+        EnableWindow(g_hRegSniEdit, !busy && SendMessageW(g_hRegCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    }
+    if (g_hZtEdit)
+    {
+        EnableWindow(g_hZtEdit, !busy && g_hZtCheck && SendMessageW(g_hZtCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    }
+    if (g_hSniCheck)
+    {
+        EnableWindow(g_hSniCheck, !busy);
+    }
+    if (g_hRegCheck)
+    {
+        EnableWindow(g_hRegCheck, !busy);
+    }
+    if (g_hZtCheck)
+    {
+        EnableWindow(g_hZtCheck, !busy);
     }
     if (g_hLangBtn)
     {
@@ -458,14 +567,10 @@ static void SetUiBusy(BOOL busy, BOOL isRestore)
 
 static DWORD WINAPI PatchWorkerThread(LPVOID lpParam) {
     WORKER_PARAMS* p = static_cast<WORKER_PARAMS*>(lpParam);
-    warp::PatchOptions options;
-    options.target_path = p->target;
-    if (p->sni[0]) options.masque_host = p->sni;
-    if (p->regSni[0]) options.reg_api_host = p->regSni;
-    const bool success = warp::RunOperation(options, p->isRestore != FALSE);
+    const bool success = warp::RunOperation(p->options, p->isRestore != FALSE);
     if (!success) UiLog("%s", Tr(p->isRestore ? STR_LOG_ERR_RESTORE_FAILED : STR_LOG_ERR_PATCH_FAILED));
     PostMessageW(g_hMainWindow, WM_APP_WORKER_DONE, (WPARAM)p->isRestore, (LPARAM)success);
-    free(p);
+    delete p;
     return 0;
 }
 
@@ -479,6 +584,10 @@ static void OnPatchClicked(HWND hwnd)
     const char* target = g_target.c_str();
     char sni[256];
     char regSni[256];
+    char ztSni[256];
+    BOOL sniEnabled;
+    BOOL regEnabled;
+    BOOL ztEnabled;
     WORKER_PARAMS* p;
 
     EnsureLogVisible(hwnd);
@@ -487,10 +596,16 @@ static void OnPatchClicked(HWND hwnd)
         SetWindowTextW(g_hLog, L"");
     }
 
+    sniEnabled = g_hSniCheck && SendMessageW(g_hSniCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    regEnabled = g_hRegCheck && SendMessageW(g_hRegCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ztEnabled = g_hZtCheck && SendMessageW(g_hZtCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
     GetEditText(hwnd, IDC_SNI_EDIT, sni, sizeof(sni));
     GetEditText(hwnd, IDC_REGSNI_EDIT, regSni, sizeof(regSni));
+    GetEditText(hwnd, IDC_ZT_EDIT, ztSni, sizeof(ztSni));
     TrimInPlace(sni);
     TrimInPlace(regSni);
+    TrimInPlace(ztSni);
 
     if (!FileExists(target))
     {
@@ -500,19 +615,15 @@ static void OnPatchClicked(HWND hwnd)
         return;
     }
 
-    p = (WORKER_PARAMS*)malloc(sizeof(WORKER_PARAMS));
+    p = new (std::nothrow) WORKER_PARAMS;
     if (!p)
     {
         UiLog("%s", Tr(STR_LOG_ERR_MEM_ALLOC));
         return;
     }
 
-    strncpy(p->target, target, sizeof(p->target) - 1);
-    p->target[sizeof(p->target) - 1] = '\0';
-    strncpy(p->sni, sni, sizeof(p->sni) - 1);
-    p->sni[sizeof(p->sni) - 1] = '\0';
-    strncpy(p->regSni, regSni, sizeof(p->regSni) - 1);
-    p->regSni[sizeof(p->regSni) - 1] = '\0';
+    p->options = warp::SelectedPatchOptions(target,
+        sniEnabled != FALSE, sni, regEnabled != FALSE, regSni, ztEnabled != FALSE, ztSni);
     p->isRestore = FALSE;
 
     SetUiBusy(TRUE, FALSE);
@@ -522,7 +633,7 @@ static void OnPatchClicked(HWND hwnd)
     {
         UiLog("%s", Tr(STR_LOG_ERR_THREAD_CREATE));
         SetUiBusy(FALSE, FALSE);
-        free(p);
+        delete p;
     }
 }
 
@@ -551,17 +662,14 @@ static void OnRestoreClicked(HWND hwnd)
         return;
     }
 
-    p = (WORKER_PARAMS*)malloc(sizeof(WORKER_PARAMS));
+    p = new (std::nothrow) WORKER_PARAMS;
     if (!p)
     {
         UiLog("%s", Tr(STR_LOG_ERR_MEM_ALLOC));
         return;
     }
 
-    strncpy(p->target, target, sizeof(p->target) - 1);
-    p->target[sizeof(p->target) - 1] = '\0';
-    p->sni[0] = '\0';
-    p->regSni[0] = '\0';
+    p->options.target_path = target;
     p->isRestore = TRUE;
 
     SetUiBusy(TRUE, TRUE);
@@ -571,7 +679,7 @@ static void OnRestoreClicked(HWND hwnd)
     {
         UiLog("%s", Tr(STR_LOG_ERR_THREAD_CREATE));
         SetUiBusy(FALSE, TRUE);
-        free(p);
+        delete p;
     }
 }
 
@@ -621,15 +729,22 @@ static void LayoutControls(HWND hwnd)
     }
     y += hintH + 10;
 
-    MoveWindow(g_hSniLabel, m, y, fieldW, 18, TRUE);
-    y += 22;
+    MoveWindow(g_hSniCheck, m, y, fieldW, UI_CHECK_H, TRUE);
+    y += UI_CHECK_H + 4;
     MoveWindow(g_hSniEdit, m, y, fieldW, UI_ROW_H, TRUE);
     y += UI_ROW_H + 12;
 
-    MoveWindow(g_hRegSniLabel, m, y, fieldW, 18, TRUE);
-    y += 22;
+    MoveWindow(g_hRegCheck, m, y, fieldW, UI_CHECK_H, TRUE);
+    y += UI_CHECK_H + 4;
     MoveWindow(g_hRegSniEdit, m, y, fieldW, UI_ROW_H, TRUE);
-    y += UI_ROW_H + 16;
+    y += UI_ROW_H + 12;
+
+    MoveWindow(g_hZtCheck, m, y, fieldW, UI_CHECK_H, TRUE);
+    y += UI_CHECK_H + 4;
+    MoveWindow(g_hZtEdit, m, y, fieldW, UI_ROW_H, TRUE);
+    y += UI_ROW_H + 6;
+    MoveWindow(g_hZtHintLabel, m, y, fieldW, 16, TRUE);
+    y += 16 + 16;
 
     MoveWindow(g_hRestoreBtn, m + fieldW - btnW - gap - btnW, y, btnW, UI_BTN_H, TRUE);
     MoveWindow(g_hPatchBtn, m + fieldW - btnW, y, btnW, UI_BTN_H, TRUE);
@@ -658,13 +773,21 @@ static void UpdateUiLanguage(HWND hwnd)
     {
         SetWindowTextW(g_hHintLabel, TrW(STR_TIP_HINT));
     }
-    if (g_hSniLabel)
+    if (g_hSniCheck)
     {
-        SetWindowTextW(g_hSniLabel, TrW(STR_MASQUE_SNI_LABEL));
+        SetWindowTextW(g_hSniCheck, TrW(STR_MASQUE_SNI_LABEL));
     }
-    if (g_hRegSniLabel)
+    if (g_hRegCheck)
     {
-        SetWindowTextW(g_hRegSniLabel, TrW(STR_REG_SNI_LABEL));
+        SetWindowTextW(g_hRegCheck, TrW(STR_REG_SNI_LABEL));
+    }
+    if (g_hZtCheck)
+    {
+        SetWindowTextW(g_hZtCheck, TrW(STR_ZT_SNI_LABEL));
+    }
+    if (g_hZtHintLabel)
+    {
+        SetWindowTextW(g_hZtHintLabel, TrW(STR_ZT_HINT));
     }
     if (g_hRestoreBtn)
     {
@@ -705,20 +828,41 @@ static void CreateControls(HWND hwnd)
         0, 0, UI_LANG_BTN_W, UI_LANG_BTN_H, hwnd, (HMENU)(INT_PTR)IDC_LANG_BTN, NULL, NULL);
     SendMessageW(g_hLangBtn, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
 
-    g_hSniLabel = CreateLabel(hwnd, TrW(STR_MASQUE_SNI_LABEL), 0, 0, 10, 18);
+    g_hSniCheck = CreateWindowExW(
+        0, L"BUTTON", TrW(STR_MASQUE_SNI_LABEL),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+        0, 0, 10, UI_CHECK_H, hwnd, (HMENU)(INT_PTR)IDC_SNI_CHECK, NULL, NULL);
+    SendMessageW(g_hSniCheck, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+    SendMessageW(g_hSniCheck, BM_SETCHECK, BST_CHECKED, 0);
     g_hSniEdit = CreateWindowExW(
         0, L"EDIT", L"" DEFAULT_SNI,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
         0, 0, 10, UI_ROW_H, hwnd, (HMENU)(INT_PTR)IDC_SNI_EDIT, NULL, NULL);
     SendMessageW(g_hSniEdit, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
 
-    g_hRegSniLabel = CreateLabel(
-        hwnd, TrW(STR_REG_SNI_LABEL), 0, 0, 10, 18);
+    g_hRegCheck = CreateWindowExW(
+        0, L"BUTTON", TrW(STR_REG_SNI_LABEL),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+        0, 0, 10, UI_CHECK_H, hwnd, (HMENU)(INT_PTR)IDC_REG_CHECK, NULL, NULL);
+    SendMessageW(g_hRegCheck, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+    SendMessageW(g_hRegCheck, BM_SETCHECK, BST_CHECKED, 0);
     g_hRegSniEdit = CreateWindowExW(
         0, L"EDIT", L"" DEFAULT_REG_SNI,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
         0, 0, 10, UI_ROW_H, hwnd, (HMENU)(INT_PTR)IDC_REGSNI_EDIT, NULL, NULL);
     SendMessageW(g_hRegSniEdit, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+
+    g_hZtCheck = CreateWindowExW(
+        0, L"BUTTON", TrW(STR_ZT_SNI_LABEL),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+        0, 0, 10, UI_CHECK_H, hwnd, (HMENU)(INT_PTR)IDC_ZT_CHECK, NULL, NULL);
+    SendMessageW(g_hZtCheck, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+    g_hZtEdit = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | WS_DISABLED,
+        0, 0, 10, UI_ROW_H, hwnd, (HMENU)(INT_PTR)IDC_ZT_EDIT, NULL, NULL);
+    SendMessageW(g_hZtEdit, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+    g_hZtHintLabel = CreateLabel(hwnd, TrW(STR_ZT_HINT), 0, 0, 10, 16);
 
     g_hRestoreBtn = CreateWindowExW(
         0, L"BUTTON", TrW(STR_RESTORE_BTN),
@@ -823,6 +967,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
 
+    case WM_NOTIFY:
+    {
+        const NMHDR* notification = (const NMHDR*)lParam;
+        if (g_darkMode && notification && notification->code == NM_CUSTOMDRAW &&
+            (notification->hwndFrom == g_hSniCheck ||
+             notification->hwndFrom == g_hRegCheck ||
+             notification->hwndFrom == g_hZtCheck))
+        {
+            const NMCUSTOMDRAW* draw = (const NMCUSTOMDRAW*)lParam;
+            if (draw->dwDrawStage == CDDS_PREPAINT)
+            {
+                DrawDarkCheckbox(draw);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
+        break;
+    }
+
     case WM_COMMAND:
         switch (LOWORD(wParam))
         {
@@ -863,8 +1025,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             }
             return 0;
+        case IDC_SNI_CHECK:
+        case IDC_REG_CHECK:
+        case IDC_ZT_CHECK:
+            if (HIWORD(wParam) == BN_CLICKED && g_hWorkerThread == NULL)
+            {
+                HWND edit = NULL;
+                if (LOWORD(wParam) == IDC_SNI_CHECK) edit = g_hSniEdit;
+                else if (LOWORD(wParam) == IDC_REG_CHECK) edit = g_hRegSniEdit;
+                else edit = g_hZtEdit;
+                if (edit)
+                {
+                    BOOL checked = SendMessageW((HWND)lParam, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    EnableWindow(edit, checked);
+                }
+                if (g_hPatchBtn)
+                {
+                    g_isPatched = FALSE;
+                    SetWindowTextW(g_hPatchBtn, TrW(STR_PATCH_BTN));
+                }
+            }
+            return 0;
         case IDC_SNI_EDIT:
         case IDC_REGSNI_EDIT:
+        case IDC_ZT_EDIT:
             if (HIWORD(wParam) == EN_CHANGE && g_hPatchBtn && g_hWorkerThread == NULL)
             {
                 g_isPatched = FALSE;
@@ -901,7 +1085,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             /* Edit fields and the read-only log (which reports as STATIC) get
                the lighter field background; labels get the window background. */
             BOOL isField = (msg == WM_CTLCOLOREDIT) || ((HWND)lParam == g_hLog);
-            if ((HWND)lParam == g_hHintLabel)
+            if ((HWND)lParam == g_hHintLabel || (HWND)lParam == g_hZtHintLabel)
             {
                 SetTextColor(hdc, RGB(0x9E, 0x9E, 0x9E));
             }
@@ -912,7 +1096,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SetBkColor(hdc, isField ? DARK_CTLBG : DARK_BG);
             return (LRESULT)(isField ? g_hCtlBrush : g_hWndBrush);
         }
-        else if ((HWND)lParam == g_hHintLabel)
+        else if ((HWND)lParam == g_hHintLabel || (HWND)lParam == g_hZtHintLabel)
         {
             HDC hdc = (HDC)wParam;
             SetTextColor(hdc, RGB(0x55, 0x55, 0x55));
@@ -1096,6 +1280,11 @@ int RunGui(HINSTANCE hInstance, int nCmdShow, int argc, char** argv)
     for (i = 1; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "--sni") == 0) SetWindowTextA(g_hSniEdit, argv[++i]);
         else if (strcmp(argv[i], "--reg-api") == 0) SetWindowTextA(g_hRegSniEdit, argv[++i]);
+        else if (strcmp(argv[i], "--zt-api") == 0) {
+            SetWindowTextA(g_hZtEdit, argv[++i]);
+            SendMessageW(g_hZtCheck, BM_SETCHECK, BST_CHECKED, 0);
+            EnableWindow(g_hZtEdit, TRUE);
+        }
     }
     warp::SetLogCallback(GuiLog, nullptr);
     ShowWindow(hwnd, nCmdShow);

@@ -78,6 +78,14 @@ std::string BuildBackupPath(const std::string& target) {
     return target + ".bak";
 }
 
+void ValidatePatchOptions(const PatchOptions& options) {
+    if (!options.masque_host && !options.reg_api_host && !options.reg_zt_host)
+        throw std::runtime_error("Specify at least one hostname to patch.");
+    if (options.masque_host) ValidateHostname(*options.masque_host);
+    if (options.reg_api_host) ValidateHostname(*options.reg_api_host);
+    if (options.reg_zt_host) ValidateHostname(*options.reg_zt_host);
+}
+
 bool FileExists(const std::string& path) {
     std::error_code ec;
     return std::filesystem::exists(path, ec);
@@ -117,7 +125,8 @@ bool RunInspect(const std::string& target) {
 static bool PatchFile(const PatchOptions& options) {
     return ::RunPatch(options.target_path.c_str(),
         options.masque_host ? options.masque_host->c_str() : nullptr,
-        options.reg_api_host ? options.reg_api_host->c_str() : nullptr) != FALSE;
+        options.reg_api_host ? options.reg_api_host->c_str() : nullptr,
+        options.reg_zt_host ? options.reg_zt_host->c_str() : nullptr) != FALSE;
 }
 
 bool RunRestore(const std::string& target) {
@@ -198,6 +207,7 @@ bool RunInspect(const std::string& target) {
         Log("MASQUE occurrences: %zu", insp.masque_occurrences);
         Log("Registration occurrences: %zu", insp.registration_occurrences);
         for (const auto& note : insp.notes) Log("Note: %s", note.c_str());
+        Log("Note: WARP updates replace the service executable. Run Patch again after an update.");
         return true;
     } catch (const std::exception& e) {
         Log("[!] %s", e.what());
@@ -210,7 +220,8 @@ static bool PatchFile(const PatchOptions& options) {
 #ifdef _WIN32
     if (is_pe(data)) return ::RunPatch(options.target_path.c_str(),
         options.masque_host ? options.masque_host->c_str() : nullptr,
-        options.reg_api_host ? options.reg_api_host->c_str() : nullptr) != FALSE;
+        options.reg_api_host ? options.reg_api_host->c_str() : nullptr,
+        options.reg_zt_host ? options.reg_zt_host->c_str() : nullptr) != FALSE;
 #endif
     const auto result = PatchBytes(data, options);
     const auto backup = BuildBackupPath(options.target_path);
@@ -242,11 +253,16 @@ bool RunRestore(const std::string& target) {
 
 bool RunPatch(const PatchOptions& options) {
     try {
-        if (!options.masque_host && !options.reg_api_host)
-            throw std::runtime_error("Specify at least one hostname to patch.");
-        if (options.masque_host) ValidateHostname(*options.masque_host);
-        if (options.reg_api_host) ValidateHostname(*options.reg_api_host);
-        return PatchFile(options);
+        ValidatePatchOptions(options);
+        if (!PatchFile(options)) return false;
+        if (options.masque_host)
+            Log("MASQUE SNI hostname: %s", options.masque_host->c_str());
+        if (options.reg_api_host)
+            Log("Consumer registration API: api.cloudflareclient.com -> %s", options.reg_api_host->c_str());
+        if (options.reg_zt_host)
+            Log("Zero Trust APIs: api.devices.cloudflare.com / api.devices.fed.cloudflare.com -> %s",
+                options.reg_zt_host->c_str());
+        return true;
     } catch (const std::exception& e) {
         Log("[!] %s", e.what());
         return false;

@@ -157,7 +157,18 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-install(TARGETS warp-sni-patcher RUNTIME DESTINATION .)
+if(APPLE AND WARP_GUI)
+    # Ship one app containing the executable used for both GUI and CLI. The
+    # bundle is double-clickable; Gatekeeper still quarantines the unsigned
+    # download, so the README documents the first-run workaround.
+    configure_file(resources/Info.plist.in generated/Info.plist @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/Info.plist"
+            DESTINATION "warp-sni-patcher.app/Contents" RENAME Info.plist)
+    install(PROGRAMS "$<TARGET_FILE:warp-sni-patcher>"
+            DESTINATION "warp-sni-patcher.app/Contents/MacOS" RENAME warp-sni-patcher)
+else()
+    install(TARGETS warp-sni-patcher RUNTIME DESTINATION .)
+endif()
 string(TOLOWER "${CMAKE_SYSTEM_NAME}" PACKAGE_PLATFORM)
 if(APPLE)
     set(PACKAGE_PLATFORM macos)

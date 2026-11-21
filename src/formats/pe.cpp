@@ -22,10 +22,11 @@
  * WARP SNI Patcher -- core (PE parsing, in-place patching, service control).
  *
  * Standalone on-disk patcher for Cloudflare WARP's warp-svc.exe. It overrides
- * two groups of hostnames baked into the binary:
+ * three groups of hostnames baked into the binary:
  *   1. MASQUE tunnel SNI hostnames (consumer-masque / zt-masque ...).
- *   2. The registration API endpoint hostname (api.cloudflareclient.com), the
- *      SNI used for the client-registration HTTPS API.
+ *   2. The consumer registration API endpoint (api.cloudflareclient.com).
+ *   3. The Zero Trust API endpoints (api.devices.cloudflare.com and
+ *      api.devices.fed.cloudflare.com), used for device enrollment and management.
  *
  * Each string is overwritten in place, keeping its original address so no Rust
  * &'static str fat-pointer or LEA needs repointing -- only the lengths:
@@ -41,6 +42,11 @@
  * ([slot][0xFF..FF marker][ptr][len]), so a replacement may be LONGER (up to
  * the measured slot capacity) with the leftover zeroed. Every API host is
  * stored as an FQDN with a trailing dot, so one is appended when it fits.
+ *
+ * The devices/federal endpoints double as the anchors that locate the parallel
+ * ptr/len arrays; they are only overwritten when a Zero Trust hostname is
+ * supplied, and a replacement equal to the current endpoint is skipped so the
+ * anchors stay intact.
  *
  * The original is preserved as <target>.bak, refreshed whenever the target
  * still contains ALL known hostnames (pristine install or fresh WARP update),
@@ -79,17 +85,32 @@ static const KNOWN_SNI g_MasqueHostnames[] = {
 };
 
 /* Registration API hosts: trailing-dot FQDNs in fixed 32-byte slots, so a
-   replacement may grow up to the slot capacity. Only the consumer endpoint is
-   a patch target; the devices/federal anchors let PatchSoaLengths find and
-   verify the parallel ptr/len arrays first. Undotted forms are accepted too. */
+   replacement may grow up to the slot capacity. The consumer endpoint and the
+   devices/federal (Zero Trust) endpoints are all patch targets; the
+   devices/federal entries also anchor PatchSoaLengths to the parallel ptr/len
+   arrays, so they are only overwritten when a Zero Trust hostname is supplied.
+   Undotted forms are accepted too. */
 static const KNOWN_SNI g_RegHostnames[] = {
     { "api.cloudflareclient.com.", 25, TRUE },
     { "api.cloudflareclient.com", 24, TRUE },
-    { "api.devices.cloudflare.com.", 27, FALSE },
-    { "api.devices.cloudflare.com", 26, FALSE },
-    { "api.devices.fed.cloudflare.com.", 31, FALSE },
-    { "api.devices.fed.cloudflare.com", 30, FALSE }
+    { "api.devices.cloudflare.com.", 27, TRUE },
+    { "api.devices.cloudflare.com", 26, TRUE },
+    { "api.devices.fed.cloudflare.com.", 31, TRUE },
+    { "api.devices.fed.cloudflare.com", 30, TRUE }
 };
+
+#define REG_ENTRY_DEVICES_DOT 2
+#define REG_ENTRY_DEVICES 3
+#define REG_ENTRY_FED_DOT 4
+#define REG_ENTRY_FED 5
+
+static BOOL IsZtRegEntry(const KNOWN_SNI* known)
+{
+    return known == &g_RegHostnames[REG_ENTRY_DEVICES_DOT] ||
+           known == &g_RegHostnames[REG_ENTRY_DEVICES] ||
+           known == &g_RegHostnames[REG_ENTRY_FED_DOT] ||
+           known == &g_RegHostnames[REG_ENTRY_FED];
+}
 
 #define MASQUE_HOSTNAME_COUNT \
     (sizeof(g_MasqueHostnames) / sizeof(g_MasqueHostnames[0]))
@@ -479,12 +500,13 @@ static void OverwriteHostname(
 }
 
 /* Rewrite Rust &'static str fat-pointer length fields ([ptr][len]) whose ptr
-   matches a patched hostname VA and whose len matches the original length. */
+   matches a patched hostname VA, whose len matches the original length, and
+   whose occurrence is patched this run (newLens[oi] != 0). */
 static DWORD PatchFatPointerLengths(
     PE_VIEW* view,
     const OCCURRENCE* occs,
-    size_t occCount,
-    size_t newLen)
+    const size_t* newLens,
+    size_t occCount)
 {
     DWORD patched = 0;
     WORD si;
@@ -523,14 +545,14 @@ static DWORD PatchFatPointerLengths(
 
             for (oi = 0; oi < occCount; ++oi)
             {
-                if (!occs[oi].known->patchTarget)
+                if (newLens[oi] == 0)
                 {
                     continue;
                 }
                 if (refVa == occs[oi].virtualAddr &&
                     refLen == (ULONGLONG)occs[oi].originalLength)
                 {
-                    ULONGLONG newLen64 = (ULONGLONG)newLen;
+                    ULONGLONG newLen64 = (ULONGLONG)newLens[oi];
                     memcpy(secBase + off + sizeof(refVa), &newLen64, sizeof(newLen64));
                     patched++;
                     break;
@@ -560,17 +582,21 @@ static const OCCURRENCE* FindOccurrenceByVa(
 }
 
 /* Registration hosts also live in two parallel arrays -- [len..][ptr..] -- that
-   code indexes at runtime. Rewrite the len paired with each patched host, but
-   only after verifying the whole ptr run is known reg hostnames and every len
-   matches its hostname's real length, so unrelated arrays never match. */
+   code indexes at runtime. Rewrite the len paired with each hostname patched
+   this run, but only after verifying the whole ptr run is known reg hostnames
+   and every len matches its hostname's real length, so unrelated arrays never
+   match. */
 static DWORD PatchSoaLengths(
     PE_VIEW* view,
     const OCCURRENCE* occs,
+    const size_t* newLens,
     size_t occCount,
-    size_t newLen)
+    BOOL* verified)
 {
     DWORD patched = 0;
     WORD si;
+
+    memset(verified, 0, occCount * sizeof(*verified));
 
     for (si = 0; si < view->sectionCount; ++si)
     {
@@ -666,15 +692,18 @@ static DWORD PatchSoaLengths(
                     {
                         ULONGLONG ptr;
                         ULONGLONG len;
+                        size_t oi;
                         const OCCURRENCE* occ;
 
                         memcpy(&ptr, secBase + runStart + i * sizeof(ULONGLONG), sizeof(ptr));
                         memcpy(&len, secBase + lenBase + i * sizeof(ULONGLONG), sizeof(len));
                         occ = FindOccurrenceByVa(occs, occCount, ptr);
 
-                        if (occ->known->patchTarget && len != (ULONGLONG)newLen)
+                        oi = (size_t)(occ - occs);
+                        verified[oi] = TRUE;
+                        if (newLens[oi] != 0 && len != (ULONGLONG)newLens[oi])
                         {
-                            ULONGLONG newLen64 = (ULONGLONG)newLen;
+                            ULONGLONG newLen64 = (ULONGLONG)newLens[oi];
                             memcpy(secBase + lenBase + i * sizeof(ULONGLONG),
                                    &newLen64, sizeof(newLen64));
                             patched++;
@@ -768,13 +797,13 @@ static DWORD PatchLengthImmediatesInRange(
     return patched;
 }
 
-/* Scan code sections for LEAs that load a patched hostname, then fix nearby
-   length immediates so the code passes the new (shorter) length. */
+/* Scan code sections for LEAs that load a hostname patched this run, then fix
+   nearby length immediates so the code passes the new length. */
 static DWORD PatchCodeLengthImmediates(
     PE_VIEW* view,
     const OCCURRENCE* occs,
-    size_t occCount,
-    size_t newLen)
+    const size_t* newLens,
+    size_t occCount)
 {
     DWORD patched = 0;
     WORD si;
@@ -813,7 +842,7 @@ static DWORD PatchCodeLengthImmediates(
 
             for (oi = 0; oi < occCount; ++oi)
             {
-                if (occs[oi].known->patchTarget &&
+                if (newLens[oi] != 0 &&
                     targetVa == occs[oi].virtualAddr)
                 {
                     matched = &occs[oi];
@@ -840,7 +869,7 @@ static DWORD PatchCodeLengthImmediates(
                     view->base + s->PointerToRawData + winStart,
                     winEnd - winStart,
                     (DWORD)matched->originalLength,
-                    (DWORD)newLen);
+                    (DWORD)newLens[matched - occs]);
             }
         }
     }
@@ -947,7 +976,14 @@ BOOL RunInspect(const char* target)
     UiLog("Format: PE\nArchitectures: x86_64\nMASQUE literals: %zu\nRegistration literals: %zu",
           masqueCount, regCount);
     if (!masqueCount || !regCount)
-        UiLog("Original hostnames are missing; this file may be patched or unsupported.");
+    {
+        char inspectBackup[MAX_PATH * 2];
+        BuildBackupPath(target, inspectBackup, sizeof(inspectBackup));
+        UiLog("%s", "Original hostnames are missing; this file may be patched or unsupported.");
+        if (FileExists(inspectBackup))
+            UiLog("%s", "    Restore needs the backup file; keep it until you are done.");
+    }
+    UiLog("%s", "Note: WARP updates replace the service executable. Run Patch again after an update.");
     free(data);
     return TRUE;
 }
@@ -968,15 +1004,19 @@ static size_t MinTargetLength(const KNOWN_SNI* list, size_t listCount)
     return best;
 }
 
-/* Largest length that every patch-target occurrence can hold in place. */
-static size_t MaxTargetCapacity(const OCCURRENCE* occs, size_t occCount)
+/* Largest length that every occurrence of a hostname group (consumer vs
+   Zero Trust devices/federal) can hold in place. */
+static size_t GroupCapacity(
+    const OCCURRENCE* occs,
+    size_t occCount,
+    BOOL ztGroup)
 {
     size_t best = (size_t)-1;
     size_t i;
     for (i = 0; i < occCount; ++i)
     {
         size_t cap;
-        if (!occs[i].known->patchTarget)
+        if (IsZtRegEntry(occs[i].known) != (ztGroup ? TRUE : FALSE))
         {
             continue;
         }
@@ -989,35 +1029,86 @@ static size_t MaxTargetCapacity(const OCCURRENCE* occs, size_t occCount)
     return best;
 }
 
-static const char* StripTrailingDot(const char* s, char* buf, size_t bufSize)
+/* TRUE when the binary contains any occurrence of a hostname group. */
+static BOOL GroupPresent(const OCCURRENCE* occs, size_t occCount, BOOL ztGroup)
 {
-    size_t len;
-    if (!buf || bufSize == 0)
+    size_t i;
+    for (i = 0; i < occCount; ++i)
     {
-        return s ? s : "";
+        if (IsZtRegEntry(occs[i].known) == (ztGroup ? TRUE : FALSE))
+        {
+            return TRUE;
+        }
     }
-    if (!s)
-    {
-        buf[0] = '\0';
-        return buf;
-    }
-    len = strlen(s);
-    if (len > 0 && s[len - 1] == '.')
-    {
-        len--;
-    }
-    if (len >= bufSize)
-    {
-        len = bufSize - 1;
-    }
-    memcpy(buf, s, len);
-    buf[len] = '\0';
-    return buf;
+    return FALSE;
 }
 
-/* Patch the target's MASQUE SNI and registration API hostname. Returns TRUE
-   on success. */
-BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
+static BOOL FedPresent(const OCCURRENCE* occs, size_t occCount)
+{
+    size_t i;
+    for (i = 0; i < occCount; ++i)
+    {
+        if (occs[i].known == &g_RegHostnames[REG_ENTRY_FED_DOT] ||
+            occs[i].known == &g_RegHostnames[REG_ENTRY_FED])
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL DevicesPresent(const OCCURRENCE* occs, size_t occCount)
+{
+    for (size_t i = 0; i < occCount; ++i)
+        if (occs[i].known == &g_RegHostnames[REG_ENTRY_DEVICES_DOT] ||
+            occs[i].known == &g_RegHostnames[REG_ENTRY_DEVICES])
+            return TRUE;
+    return FALSE;
+}
+
+/* Build the trailing-dot FQDN form of a replacement hostname. Points
+   *outFinal at the dotted form when it fits the capacity, otherwise at the
+   as-typed string when that alone fits. Returns FALSE when neither fits. */
+static BOOL ChooseReplacement(
+    const char* host,
+    size_t hostLen,
+    char* dottedBuf,
+    size_t dottedBufSize,
+    size_t capacity,
+    const char** outFinal,
+    size_t* outLen)
+{
+    size_t dottedLen;
+    if (hostLen > 0 && host[hostLen - 1] == '.')
+    {
+        dottedLen = hostLen;
+        _snprintf(dottedBuf, dottedBufSize, "%s", host);
+    }
+    else
+    {
+        dottedLen = hostLen + 1;
+        _snprintf(dottedBuf, dottedBufSize, "%s.", host);
+    }
+    dottedBuf[dottedBufSize - 1] = '\0';
+
+    if (dottedLen <= capacity)
+    {
+        *outFinal = dottedBuf;
+        *outLen = dottedLen;
+        return TRUE;
+    }
+    if (hostLen <= capacity)
+    {
+        *outFinal = host;
+        *outLen = hostLen;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Patch the target's MASQUE SNI, registration API and Zero Trust API
+   hostnames. Returns TRUE on success. */
+BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni, const char* newZtSni)
 {
     char backup[MAX_PATH * 2];
     unsigned char* source = NULL;
@@ -1028,29 +1119,29 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
     PE_VIEW view;
     OCCURRENCE masqueOccs[MAX_OCCURRENCES];
     OCCURRENCE regOccs[MAX_OCCURRENCES];
+    size_t masqueLens[MAX_OCCURRENCES];
+    size_t regLens[MAX_OCCURRENCES];
+    BOOL regVerified[MAX_OCCURRENCES];
+    const char* regValues[MAX_OCCURRENCES];
     size_t masqueCount = 0;
     size_t regCount = 0;
-    size_t masqueTargets;
-    size_t regTargets;
     size_t newLen;
     size_t minMasqueLen;
     size_t regLenPlain;
-    size_t regLenDotted;
-    size_t regLenFinal;
-    size_t regCap;
+    size_t ztLenPlain;
     char regDotted[256];
-    const char* regFinal;
+    char ztDotted[256];
+    const char* regFinal = "";
+    size_t regLenFinal = 0;
+    const char* ztFinal = "";
+    size_t ztLenFinal = 0;
     size_t i;
-    DWORD lenFieldsPatched = 0;
-    DWORD soaPatched = 0;
-    DWORD codeImmsPatched = 0;
-    BOOL regLenChanged;
 
     newLen = newSni ? strlen(newSni) : 0;
     minMasqueLen = MinTargetLength(g_MasqueHostnames, MASQUE_HOSTNAME_COUNT);
-    if (!newSni && !newRegSni)
+    if (!newSni && !newRegSni && !newZtSni)
     {
-        UiLog("[!] Please specify at least one of MASQUE SNI or registration API.");
+        UiLog("[!] Please specify at least one of MASQUE SNI, registration API, or Zero Trust API.");
         return FALSE;
     }
     if (newSni && newLen == 0)
@@ -1080,6 +1171,19 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
         return FALSE;
     }
 
+    ztLenPlain = newZtSni ? strlen(newZtSni) : 0;
+    if (newZtSni && ztLenPlain == 0)
+    {
+        UiLog("[!] Zero Trust API hostname cannot be empty. Please enter a hostname (e.g. %s).", DEFAULT_REG_SNI);
+        return FALSE;
+    }
+    if (newZtSni && ztLenPlain > sizeof(ztDotted) - 2)
+    {
+        UiLog("[!] The Zero Trust hostname is too long (maximum %zu characters).",
+              sizeof(ztDotted) - 2);
+        return FALSE;
+    }
+
     if (!FileExists(target))
     {
         UiLog("[!] Could not find warp-svc.exe at: %s", target);
@@ -1100,7 +1204,9 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
         size_t tMasque;
         size_t tReg;
         BOOL masqOk;
-        BOOL regOk;
+        BOOL consumerOk;
+        BOOL devicesOk;
+        BOOL fedOk;
 
         targetBuf = ReadWholeFile(target, &targetSize);
         if (!targetBuf)
@@ -1119,17 +1225,19 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
                                   REG_HOSTNAME_COUNT, TRUE,
                                   regOccs, MAX_OCCURRENCES);
         masqOk = CountTargets(masqueOccs, tMasque) > 0;
-        regOk = CountTargets(regOccs, tReg) > 0;
+        consumerOk = GroupPresent(regOccs, tReg, FALSE);
+        devicesOk = DevicesPresent(regOccs, tReg);
+        fedOk = FedPresent(regOccs, tReg);
 
-        if (masqOk && regOk)
+        if (masqOk && consumerOk && devicesOk && fedOk)
         {
             /* Pristine source containing all original hostnames: refresh the backup */
             refreshBackup = TRUE;
             source = targetBuf;
             sourceSize = targetSize;
             view = targetView;
-            masqueCount = newSni ? tMasque : 0;
-            regCount = newRegSni ? tReg : 0;
+            masqueCount = tMasque;
+            regCount = tReg;
         }
         else
         {
@@ -1144,18 +1252,19 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
                 return FALSE;
             }
 
-            /* Can targetBuf provide the targets for the requested patch? */
+            /* Can targetBuf provide the hostnames for the requested patch? */
             BOOL canUseTarget = TRUE;
             if (newSni && !masqOk) canUseTarget = FALSE;
-            if (newRegSni && !regOk) canUseTarget = FALSE;
+            if (newRegSni && !consumerOk) canUseTarget = FALSE;
+            if (newZtSni && (!devicesOk || !fedOk)) canUseTarget = FALSE;
 
             if (canUseTarget)
             {
                 source = targetBuf;
                 sourceSize = targetSize;
                 view = targetView;
-                masqueCount = newSni ? tMasque : 0;
-                regCount = newRegSni ? tReg : 0;
+                masqueCount = tMasque;
+                regCount = tReg;
             }
             else
             {
@@ -1187,10 +1296,11 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
                 tReg = CollectOccurrences(&view, g_RegHostnames,
                                           REG_HOSTNAME_COUNT, TRUE,
                                           regOccs, MAX_OCCURRENCES);
-                masqueCount = newSni ? tMasque : 0;
-                regCount = newRegSni ? tReg : 0;
+                masqueCount = tMasque;
+                regCount = tReg;
                 if ((newSni && CountTargets(masqueOccs, masqueCount) == 0) ||
-                    (newRegSni && CountTargets(regOccs, regCount) == 0))
+                    (newRegSni && !GroupPresent(regOccs, regCount, FALSE)) ||
+                    (newZtSni && (!DevicesPresent(regOccs, regCount) || !FedPresent(regOccs, regCount))))
                 {
                     UiLog("%s", "[!] Could not find original hostnames in the backup file.");
                     UiLog("%s", "    This version of Cloudflare WARP may not be supported.");
@@ -1201,50 +1311,32 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
         }
     }
 
-    masqueTargets = CountTargets(masqueOccs, masqueCount);
-    regTargets = CountTargets(regOccs, regCount);
-
     /* Every API host is stored as a trailing-dot FQDN, so prefer the dotted
        form of the input; fall back to as-typed only when that alone fits. */
-    if (!newRegSni)
+    if (newRegSni)
     {
-        regCount = 0;
-        regFinal = "";
-        regLenFinal = 0;
+        size_t regCap = GroupCapacity(regOccs, regCount, FALSE);
+        if (!ChooseReplacement(newRegSni, regLenPlain, regDotted, sizeof(regDotted),
+                               regCap, &regFinal, &regLenFinal))
+        {
+            UiLog("[!] Registration hostname '%s' is too long (%zu characters; maximum is %zu).",
+                  newRegSni, regLenPlain, regCap);
+            UiLog("    Tip: The default '%s' is recommended.", DEFAULT_REG_SNI);
+            free(source);
+            return FALSE;
+        }
     }
-    else
+    if (newZtSni)
     {
-    if (newRegSni[regLenPlain - 1] == '.')
-    {
-        regLenDotted = regLenPlain;
-        _snprintf(regDotted, sizeof(regDotted), "%s", newRegSni);
-    }
-    else
-    {
-        regLenDotted = regLenPlain + 1;
-        _snprintf(regDotted, sizeof(regDotted), "%s.", newRegSni);
-    }
-    regDotted[sizeof(regDotted) - 1] = '\0';
-
-    regCap = MaxTargetCapacity(regOccs, regCount);
-    if (regLenDotted <= regCap)
-    {
-        regFinal = regDotted;
-        regLenFinal = regLenDotted;
-    }
-    else if (regLenPlain <= regCap)
-    {
-        regFinal = newRegSni;
-        regLenFinal = regLenPlain;
-    }
-    else
-    {
-        UiLog("[!] Registration hostname '%s' is too long (%zu characters; maximum is %zu).",
-              newRegSni, regLenPlain, regCap);
-        UiLog("    Tip: The default '%s' is recommended.", DEFAULT_REG_SNI);
-        free(source);
-        return FALSE;
-    }
+        size_t ztCap = GroupCapacity(regOccs, regCount, TRUE);
+        if (!ChooseReplacement(newZtSni, ztLenPlain, ztDotted, sizeof(ztDotted),
+                               ztCap, &ztFinal, &ztLenFinal))
+        {
+            UiLog("[!] Zero Trust hostname '%s' is too long (%zu characters; maximum is %zu).",
+                  newZtSni, ztLenPlain, ztCap);
+            free(source);
+            return FALSE;
+        }
     }
 
     if (refreshBackup)
@@ -1254,51 +1346,81 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
         memcpy(original, source, sourceSize);
     }
 
+    /* Decide what each occurrence becomes; a 0 length leaves it unchanged. */
+    for (i = 0; i < masqueCount; ++i)
+    {
+        masqueLens[i] = (newSni && masqueOccs[i].known->patchTarget) ? newLen : 0;
+    }
+    for (i = 0; i < regCount; ++i)
+    {
+        regLens[i] = 0;
+        regValues[i] = NULL;
+        if (IsZtRegEntry(regOccs[i].known))
+        {
+            if (!newZtSni)
+            {
+                continue;
+            }
+            /* A replacement equal to the endpoint already in the binary is a
+               no-op; keep the original string so the array anchors stay put. */
+            if (regOccs[i].originalLength == ztLenFinal &&
+                memcmp(view.base + regOccs[i].fileOffset, ztFinal, ztLenFinal) == 0)
+            {
+                UiLog("[~] Zero Trust endpoint '%s' is already in use; left unchanged.", ztFinal);
+                continue;
+            }
+            regLens[i] = ztLenFinal;
+            regValues[i] = ztFinal;
+        }
+        else
+        {
+            if (!newRegSni)
+            {
+                continue;
+            }
+            regLens[i] = regLenFinal;
+            regValues[i] = regFinal;
+        }
+    }
+
     /* Overwrite the hostname strings in place. */
     if (newSni)
     {
         for (i = 0; i < masqueCount; ++i)
         {
-            if (masqueOccs[i].known->patchTarget)
+            if (masqueLens[i])
             {
-                OverwriteHostname(&view, &masqueOccs[i], newSni, newLen);
+                OverwriteHostname(&view, &masqueOccs[i], newSni, masqueLens[i]);
             }
         }
-        lenFieldsPatched += PatchFatPointerLengths(&view, masqueOccs, masqueCount, newLen);
-        codeImmsPatched += PatchCodeLengthImmediates(&view, masqueOccs, masqueCount, newLen);
+        PatchFatPointerLengths(&view, masqueOccs, masqueLens, masqueCount);
+        PatchCodeLengthImmediates(&view, masqueOccs, masqueLens, masqueCount);
     }
-    if (newRegSni)
+    if (newRegSni || newZtSni)
     {
         for (i = 0; i < regCount; ++i)
         {
-            if (regOccs[i].known->patchTarget)
+            if (regLens[i])
             {
-                OverwriteHostname(&view, &regOccs[i], regFinal, regLenFinal);
+                OverwriteHostname(&view, &regOccs[i], regValues[i], regLens[i]);
             }
         }
-        lenFieldsPatched += PatchFatPointerLengths(&view, regOccs, regCount, regLenFinal);
-        soaPatched = PatchSoaLengths(&view, regOccs, regCount, regLenFinal);
-        codeImmsPatched += PatchCodeLengthImmediates(&view, regOccs, regCount, regLenFinal);
+        PatchFatPointerLengths(&view, regOccs, regLens, regCount);
+        PatchSoaLengths(&view, regOccs, regLens, regCount, regVerified);
+        PatchCodeLengthImmediates(&view, regOccs, regLens, regCount);
     }
 
-    /* If the reg length changed, the ptr/len array must have been updated, or
-       the service would read a truncated hostname -- refuse to write. */
-    regLenChanged = FALSE;
+    /* Every changed API length must be paired with a verified pointer-array
+       entry. Updating another endpoint's length does not prove this one safe. */
     for (i = 0; i < regCount; ++i)
     {
-        if (regOccs[i].known->patchTarget &&
-            regOccs[i].originalLength != regLenFinal)
+        if (regLens[i] && regOccs[i].originalLength != regLens[i] && !regVerified[i])
         {
-            regLenChanged = TRUE;
+            UiLog("%s", "[!] Could not safely update API hostname lengths in this version of WARP.");
+            free(source);
+            free(original);
+            return FALSE;
         }
-    }
-    if (regLenChanged && soaPatched == 0)
-    {
-        UiLog("%s", "[!] Could not safely update registration hostname in this version of WARP.");
-        UiLog("    Tip: The default '%s' is recommended.", DEFAULT_REG_SNI);
-        free(source);
-        free(original);
-        return FALSE;
     }
 
     if (original)
@@ -1315,120 +1437,7 @@ BOOL RunPatch(const char* target, const char* newSni, const char* newRegSni)
     }
 
     free(source);
-    {
-        char uniqueMasque[16][256];
-        size_t uniqueMasqueCount = 0;
-        char uniqueReg[16][256];
-        size_t uniqueRegCount = 0;
-        char cleanNewSni[256];
-        char cleanNewRegSni[256];
-        size_t k, u;
-
-        memset(uniqueMasque, 0, sizeof(uniqueMasque));
-        memset(uniqueReg, 0, sizeof(uniqueReg));
-        memset(cleanNewSni, 0, sizeof(cleanNewSni));
-        memset(cleanNewRegSni, 0, sizeof(cleanNewRegSni));
-
-        if (newSni) StripTrailingDot(newSni, cleanNewSni, sizeof(cleanNewSni));
-        if (newRegSni) StripTrailingDot(newRegSni, cleanNewRegSni, sizeof(cleanNewRegSni));
-
-        /* Collect unique patched MASQUE hostnames in definition order */
-        for (k = 0; k < MASQUE_HOSTNAME_COUNT; ++k)
-        {
-            if (!g_MasqueHostnames[k].patchTarget)
-            {
-                continue;
-            }
-            for (i = 0; i < masqueCount; ++i)
-            {
-                if (masqueOccs[i].known == &g_MasqueHostnames[k])
-                {
-                    char clean[256];
-                    memset(clean, 0, sizeof(clean));
-                    StripTrailingDot(g_MasqueHostnames[k].value, clean, sizeof(clean));
-                    BOOL exists = FALSE;
-                    for (u = 0; u < uniqueMasqueCount; ++u)
-                    {
-                        if (strcmp(uniqueMasque[u], clean) == 0)
-                        {
-                            exists = TRUE;
-                            break;
-                        }
-                    }
-                    if (!exists && uniqueMasqueCount < 16)
-                    {
-                        _snprintf(uniqueMasque[uniqueMasqueCount],
-                                  sizeof(uniqueMasque[uniqueMasqueCount]),
-                                  "%s", clean);
-                        uniqueMasqueCount++;
-                    }
-                    break;
-                }
-            }
-        }
-
-        /* Collect unique patched Registration hostnames in definition order */
-        for (k = 0; k < REG_HOSTNAME_COUNT; ++k)
-        {
-            if (!g_RegHostnames[k].patchTarget)
-            {
-                continue;
-            }
-            for (i = 0; i < regCount; ++i)
-            {
-                if (regOccs[i].known == &g_RegHostnames[k])
-                {
-                    char clean[256];
-                    memset(clean, 0, sizeof(clean));
-                    StripTrailingDot(g_RegHostnames[k].value, clean, sizeof(clean));
-                    BOOL exists = FALSE;
-                    for (u = 0; u < uniqueRegCount; ++u)
-                    {
-                        if (strcmp(uniqueReg[u], clean) == 0)
-                        {
-                            exists = TRUE;
-                            break;
-                        }
-                    }
-                    if (!exists && uniqueRegCount < 16)
-                    {
-                        _snprintf(uniqueReg[uniqueRegCount],
-                                  sizeof(uniqueReg[uniqueRegCount]),
-                                  "%s", clean);
-                        uniqueRegCount++;
-                    }
-                    break;
-                }
-            }
-        }
-
-        UiLog("%s", "Patching...");
-        /* UiLog("MASQUE SNI:");
-        if (uniqueMasqueCount > 0)
-        {
-            for (u = 0; u < uniqueMasqueCount; ++u)
-            {
-                UiLog("%s -> %s", uniqueMasque[u], cleanNewSni);
-            }
-        }
-        else
-        {
-            UiLog("-> %s", cleanNewSni);
-        }
-
-        UiLog("Registration API:");
-        if (uniqueRegCount > 0)
-        {
-            for (u = 0; u < uniqueRegCount; ++u)
-            {
-                UiLog("%s -> %s", uniqueReg[u], cleanNewRegSni);
-            }
-        }
-        else
-        {
-            UiLog("-> %s", cleanNewRegSni);
-        } */
-    }
+    UiLog("%s", "Patching...");
     return TRUE;
 }
 

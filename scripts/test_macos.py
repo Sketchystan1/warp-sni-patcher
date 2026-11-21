@@ -5,7 +5,9 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -18,7 +20,7 @@ SHA256 = "cc654394ed16d3d0e3905eaa32dc2d7d97d1de0d29f455972087b0a6779588e7"
 RESOURCES = Path("/Applications/Cloudflare WARP.app/Contents/Resources")
 DAEMON = RESOURCES / "CloudflareWARP"
 CLI = RESOURCES / "warp-cli"
-PATCHER = Path(".cache/macos-smoke/warp-sni-patcher").resolve()
+PATCHER = Path(".cache/macos-smoke/warp-sni-patcher.app/Contents/MacOS/warp-sni-patcher").resolve()
 
 
 def run(*args, check=True, timeout=60, show=False):
@@ -110,17 +112,27 @@ def main():
     if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("This destructive integration test requires a disposable macOS Actions runner")
     print(f"Testing WARP {VERSION} on macOS {platform.mac_ver()[0]} {platform.machine()}", flush=True)
-    run("/usr/bin/csrutil", "status", show=True)
+    sip = run("/usr/bin/csrutil", "status", show=True)
+    if "enabled" not in sip.stdout:
+        raise RuntimeError("Expected SIP to be enabled on this runner so the test covers SIP-on patching")
     archives = list(Path(".cache/native").glob("warp-sni-patcher-*-macos.zip"))
     if len(archives) != 1:
         raise RuntimeError("Expected exactly one macOS package")
     with zipfile.ZipFile(archives[0]) as archive:
-        if archive.namelist() != ["warp-sni-patcher"]:
-            raise RuntimeError("The macOS ZIP must contain only the executable")
-        if archive.getinfo("warp-sni-patcher").external_attr >> 16 & 0o777 != 0o755:
-            raise RuntimeError("The packaged executable must have mode 0755")
-        PATCHER.parent.mkdir(exist_ok=True)
-        PATCHER.write_bytes(archive.read("warp-sni-patcher"))
+        app_executable = "warp-sni-patcher.app/Contents/MacOS/warp-sni-patcher"
+        app_plist = "warp-sni-patcher.app/Contents/Info.plist"
+        files = {entry.filename for entry in archive.infolist() if not entry.is_dir()}
+        if files != {app_executable, app_plist}:
+            raise RuntimeError("The macOS ZIP must contain only the app bundle")
+        if archive.getinfo(app_executable).external_attr >> 16 & 0o777 != 0o755:
+            raise RuntimeError("The bundled executable must have mode 0755")
+        executable = archive.read(app_executable)
+        plist = archive.read(app_plist)
+        if plistlib.loads(plist).get("CFBundleExecutable") != "warp-sni-patcher":
+            raise RuntimeError("The app bundle must name the packaged executable in Info.plist")
+        PATCHER.parent.mkdir(parents=True, exist_ok=True)
+        PATCHER.write_bytes(executable)
+        (PATCHER.parent.parent / "Info.plist").write_bytes(plist)
     PATCHER.chmod(0o755)
     run("codesign", "--verify", "--strict", "--all-architectures", PATCHER)
     pkg_path = Path(".cache") / f"Cloudflare_WARP_{VERSION}.pkg"
@@ -167,7 +179,40 @@ def main():
             raise RuntimeError("Restore did not recover Cloudflare's signature")
         cli("registration", "new", timeout=90)
         connected("Restored")
-        print("PASS: registration, MASQUE tunnel, ad-hoc signing, and exact signed restore", flush=True)
+
+        # Zero Trust endpoints: replace api.devices.cloudflare.com (and the federal
+        # variant) in place and verify daemon health, then restore. The test
+        # hostname does not serve an API; enrollment needs a real organization
+        # and a working replacement endpoint.
+        cli("disconnect")
+        cli("registration", "delete")
+        zt_host = "api.devices.example.com"
+        before = DAEMON.read_bytes()
+        expected = sum(before.count(host) for host in (
+            b"api.devices.cloudflare.com.", b"api.devices.fed.cloudflare.com."))
+        run("sudo", PATCHER, "patch", "--zt-api", zt_host, timeout=120, show=True)
+        data = DAEMON.read_bytes()
+        if expected == 0 or data.count((zt_host + ".").encode()) != expected:
+            raise RuntimeError("Zero Trust endpoints were not patched into the daemon")
+        if b"api.devices.cloudflare.com." in data or b"api.devices.fed.cloudflare.com." in data:
+            raise RuntimeError("Zero Trust endpoints remained after patching")
+        original_lengths = struct.pack("<QQQ", 25, 27, 31)
+        patched_lengths = struct.pack("<QQQ", 25, len(zt_host) + 1, len(zt_host) + 1)
+        if (data.count(patched_lengths) != before.count(original_lengths) or
+                original_lengths in data):
+            raise RuntimeError("Zero Trust endpoint lengths were not updated in every architecture")
+        if "Signature=adhoc" not in signature():
+            raise RuntimeError("Expected an ad-hoc signature after the Zero Trust patch")
+        wait_ready()
+        run("sudo", PATCHER, "restore", timeout=120, show=True)
+        if digest(DAEMON) != original or backup.exists():
+            raise RuntimeError("Restore did not recover the exact original daemon after the Zero Trust test")
+        if "TeamIdentifier=68WVV388M8" not in signature():
+            raise RuntimeError("Restore did not recover Cloudflare's signature after the Zero Trust test")
+        wait_ready()
+        cli("registration", "new", timeout=90)
+        connected("Restored after Zero Trust patch")
+        print("PASS: registration, MASQUE tunnel, ad-hoc signing, Zero Trust endpoints, and exact signed restore", flush=True)
     except Exception:
         registration_diagnostics()
         raise
