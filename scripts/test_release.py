@@ -10,13 +10,33 @@ class ReleaseTests(unittest.TestCase):
         args.update(overrides)
         return release_plan(**args)
 
-    def test_notes_include_only_latest_version(self):
-        version, notes = release_entry("# Changelog\n\n## [1.2.0] - 2026-10-15\n\n- New GUI\n\n## [1.1.0]\n- Old GUI\n")
-        self.assertEqual(version, "1.2.0")
-        self.assertEqual(notes, "- New GUI")
+    def test_notes_include_subversions_from_the_same_minor(self):
+        entries = ["## [2.1.1] - 2026-11-18\n\n- Latest changes.",
+                   "## [2.1.0] - 2026-11-18\n\n- Bug fix.",
+                   "## [2.0.0] - 2026-11-17\n\n- Version 2.",
+                   "## [1.16.0] - 2026-11-07\n\n- Legacy changes."]
+        for newline in ("\n", "\r\n"):
+            for index, expected_version in enumerate(("2.1.1", "2.1.0", "2.0.0", "1.16.0")):
+                with self.subTest(newline=repr(newline), version=expected_version):
+                    changelog = "# Changelog\n\n## [Unreleased]\n\n- Future changes.\n\n"
+                    changelog += "\n\n".join(entries[index:]) + "\n"
+                    version, notes = release_entry(changelog.replace("\n", newline))
+                    self.assertEqual(version, expected_version)
+                    expected = "\n\n".join(entries[index:2] if index < 2 else entries[index:index + 1])
+                    self.assertEqual(notes, expected.replace("\n", newline))
+
+    def test_notes_stop_at_unversioned_heading_or_other_minor(self):
+        latest = "## [2.1.1]\n- Latest changes."
+        for boundary in ("## [Unreleased]", "## Other notes", "## [2.0.0]", "## [2.10.0]", "## [1.16.0]"):
+            with self.subTest(boundary=boundary):
+                version, notes = release_entry(f"{latest}\n\n{boundary}\n- Excluded.\n\n## [2.1.0]\n- Also excluded.\n")
+                self.assertEqual(version, "2.1.1")
+                self.assertEqual(notes, latest)
 
     def test_empty_notes_and_missing_version_rejected(self):
-        for text in ("# Changelog", "## [1.2.0]\n\n## [1.1.0]\n- Old"):
+        for text in ("# Changelog", "## [Unreleased]\n- Future", "## [1.2.0]\n",
+                     "## [1.2.0]\n\n## [1.1.0]\n- Old",
+                     "## [1.2.0]\n\n## [Unreleased]\n- Future"):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 release_entry(text)
 

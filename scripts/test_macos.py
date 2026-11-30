@@ -114,7 +114,9 @@ def main():
     print(f"Testing WARP {VERSION} on macOS {platform.mac_ver()[0]} {platform.machine()}", flush=True)
     sip = run("/usr/bin/csrutil", "status", show=True)
     if "enabled" not in sip.stdout:
-        raise RuntimeError("Expected SIP to be enabled on this runner so the test covers SIP-on patching")
+        if platform.machine() != "x86_64" or "disabled" not in sip.stdout:
+            raise RuntimeError("Expected SIP to be enabled on this runner so the test covers SIP-on patching")
+        print("::warning::SIP is disabled on this Intel runner; SIP-enabled coverage requires the ARM runner.", flush=True)
     archives = list(Path(".cache/native").glob("warp-sni-patcher-*-macos.zip"))
     if len(archives) != 1:
         raise RuntimeError("Expected exactly one macOS package")

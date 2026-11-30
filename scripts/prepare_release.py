@@ -11,15 +11,23 @@ HEADER = re.compile(rf"^## \[({VERSION})\][^\n]*$", re.MULTILINE)
 
 
 def release_entry(changelog):
-    headers = list(HEADER.finditer(changelog))
-    if not headers:
+    sections = iter(re.split(r"(?=^## )", changelog, flags=re.MULTILINE))
+    for section in sections:
+        header = HEADER.match(section)
+        if header:
+            break
+    else:
         raise ValueError("CHANGELOG.md needs a version heading such as ## [1.2.0].")
-    first = headers[0]
-    end = headers[1].start() if len(headers) > 1 else len(changelog)
-    notes = changelog[first.end():end].strip()
-    if not notes:
+    if not section[header.end():].strip():
         raise ValueError("The latest changelog entry has no release notes.")
-    return first[1], notes
+    version = header[1]
+    notes = [section]
+    for section in sections:
+        header = HEADER.match(section)
+        if not header or header[1].split(".")[:2] != version.split(".")[:2]:
+            break
+        notes.append(section)
+    return version, "".join(notes).strip()
 
 
 def release_plan(version, event, ref_type, ref_name, requested_tag, prerelease, existing_sha, head_sha):

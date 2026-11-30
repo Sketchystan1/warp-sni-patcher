@@ -154,6 +154,8 @@ if(BUILD_TESTING)
             ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli.py" -v)
         add_test(NAME ReleaseTests COMMAND ${Python3_EXECUTABLE}
             "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_release.py" -v)
+        add_test(NAME MacosRunnerTests COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_macos_runner.py" -v)
     endif()
 endif()
 
