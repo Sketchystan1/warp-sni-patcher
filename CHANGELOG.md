@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.1] - 2026-11-30
+
+- Fix Windows API hostname patching for WARP 2026.9.3927.0 and newer compact endpoint length tables.
+- Support the compact API length tables in Linux WARP 2026.9.3927.0.
+
 ## [1.3.0] - 2026-10-24
 
 - Add Zero Trust API hostname patching.

@@ -668,6 +668,7 @@ static DWORD PatchSoaLengths(
             {
                 /* Verify the parallel len array pairs up with the ptr array. */
                 BOOL allMatch = TRUE;
+                BOOL packedLengths = FALSE;
                 size_t i;
 
                 for (i = 0; i < runCount; ++i)
@@ -686,6 +687,36 @@ static DWORD PatchSoaLengths(
                     }
                 }
 
+                /* Newer WARP builds pack the lengths into one byte per entry. */
+                if (!allMatch)
+                {
+                    size_t packedSize = (runCount + 7) & ~(size_t)7;
+                    if (packedSize <= runStart)
+                    {
+                        lenBase = runStart - packedSize;
+                        allMatch = TRUE;
+                        for (i = 0; i < runCount; ++i)
+                        {
+                            ULONGLONG ptr;
+                            const OCCURRENCE* occ;
+                            memcpy(&ptr, secBase + runStart + i * sizeof(ULONGLONG), sizeof(ptr));
+                            occ = FindOccurrenceByVa(occs, occCount, ptr);
+                            if (!occ || occ->originalLength > 0xff ||
+                                (newLens[occ - occs] > 0xff) ||
+                                secBase[lenBase + i] != occ->originalLength)
+                            {
+                                allMatch = FALSE;
+                                break;
+                            }
+                        }
+                        for (i = runCount; allMatch && i < packedSize; ++i)
+                        {
+                            if (secBase[lenBase + i] != 0) allMatch = FALSE;
+                        }
+                        packedLengths = allMatch;
+                    }
+                }
+
                 if (allMatch)
                 {
                     for (i = 0; i < runCount; ++i)
@@ -696,7 +727,10 @@ static DWORD PatchSoaLengths(
                         const OCCURRENCE* occ;
 
                         memcpy(&ptr, secBase + runStart + i * sizeof(ULONGLONG), sizeof(ptr));
-                        memcpy(&len, secBase + lenBase + i * sizeof(ULONGLONG), sizeof(len));
+                        if (packedLengths)
+                            len = secBase[lenBase + i];
+                        else
+                            memcpy(&len, secBase + lenBase + i * sizeof(ULONGLONG), sizeof(len));
                         occ = FindOccurrenceByVa(occs, occCount, ptr);
 
                         oi = (size_t)(occ - occs);
@@ -704,8 +738,11 @@ static DWORD PatchSoaLengths(
                         if (newLens[oi] != 0 && len != (ULONGLONG)newLens[oi])
                         {
                             ULONGLONG newLen64 = (ULONGLONG)newLens[oi];
-                            memcpy(secBase + lenBase + i * sizeof(ULONGLONG),
-                                   &newLen64, sizeof(newLen64));
+                            if (packedLengths)
+                                secBase[lenBase + i] = (unsigned char)newLen64;
+                            else
+                                memcpy(secBase + lenBase + i * sizeof(ULONGLONG),
+                                       &newLen64, sizeof(newLen64));
                             patched++;
                         }
                     }

@@ -22,8 +22,8 @@ using namespace warp;
 
 namespace {
 
-// These recognizers intentionally describe the complete compiler sequences
-// inspected in Cloudflare's Ubuntu amd64 2026.8.2100.0 and 2026.8.2110.0 packages.
+// These recognizers intentionally describe complete compiler sequences verified
+// in Cloudflare's Ubuntu amd64 2026.8.2100.0, 2026.8.2110.0, and 2026.9.3927.0 packages.
 // Unsupported instruction layouts fail closed instead of guessing at nearby
 // integers. No offsets or virtual addresses from that build are hard-coded.
 [[noreturn]] void fail(const std::string& message) {
@@ -71,6 +71,8 @@ struct Relocation {
 struct Lea {
     std::uint64_t offset, address, target;
 };
+
+using LengthArray = std::pair<std::uint64_t, unsigned>;
 
 struct LoadSegment {
     std::uint64_t address, offset, file_size, memory_size, flags;
@@ -405,35 +407,60 @@ void repoint_lea(Bytes& bytes, const Lea& lea, std::uint64_t target) {
 
 // Verify that the pointer and length arrays are loaded with the same index.
 // Linux keeps these arrays in different sections, unlike the Windows layout.
-std::set<std::uint64_t> paired_lengths(const Elf& elf, std::uint64_t pointer_array,
-                                     const std::array<Host, 3>& found) {
-    std::set<std::uint64_t> result;
+std::set<LengthArray> paired_lengths(const Elf& elf, std::uint64_t pointer_array,
+                                    const std::array<Host, 3>& found) {
+    std::set<LengthArray> result;
     std::map<std::uint64_t, std::set<std::uint64_t>> consumed_references;
     const auto refs = references(elf, pointer_array);
     if (refs.empty()) fail("registration pointer array has no verified code references");
     const std::vector<int> pattern{
         0x48,0x8d,0x05,-1,-1,-1,-1, 0x48,0x8b,0x1c,0xc8,
         0x48,0x8d,0x05,-1,-1,-1,-1, 0x4c,0x8b,0x3c,0xc8};
+    const std::vector<int> packed_pointer_first{
+        0x48,0x8d,0x05,-1,-1,-1,-1, 0x48,0x8b,0x1c,0xc8,
+        0x48,0x8d,0x05,-1,-1,-1,-1, 0x44,0x0f,0xb6,0x3c,0x01};
+    const std::vector<int> packed_lengths_first{
+        0x48,0x8d,0x05,-1,-1,-1,-1, 0x0f,0xb6,0x1c,0x01,
+        0x48,0x8d,0x05,-1,-1,-1,-1, 0x4c,0x8b,0x3c,0xc8};
+    auto verify_array = [&](const Lea& lea, unsigned width) {
+        const auto count = width == 8 ? 24u : 3u;
+        if (!elf.section_at(lea.target, count).data()) return false;
+        const auto length_offset = elf.file_offset(lea.target, count);
+        for (std::size_t i = 0; i < found.size(); ++i)
+            if (integer(elf.bytes, length_offset + i * width, width) != found[i].text.size()) return false;
+        result.emplace(length_offset, width);
+        consumed_references[lea.target].insert(lea.offset);
+        return true;
+    };
     for (const auto& ref : refs) {
         bool verified = false;
         for (const auto delta : {0u, 11u}) {
             if (ref.offset < delta || ref.address < delta) continue;
             const auto offset = ref.offset - delta;
             const auto address = ref.address - delta;
-            if (!matches(elf.bytes, offset, pattern) || !elf.function_contains(address, pattern.size(), "warp_api_client")) continue;
-            const auto other_offset = offset + (delta == 0 ? 11 : 0);
-            const auto other = std::find_if(elf.leas.begin(), elf.leas.end(), [&](const Lea& lea) { return lea.offset == other_offset; });
-            if (other == elf.leas.end()) continue;
-            const auto& section = elf.section_at(other->target, 24);
-            if (!section.data()) continue;
-            const auto length_offset = elf.file_offset(other->target, 24);
-            bool lengths_match = true;
-            for (std::size_t i = 0; i < found.size(); ++i)
-                if (integer(elf.bytes, length_offset + i * 8, 8) != found[i].text.size()) lengths_match = false;
-            if (!lengths_match) continue;
-            result.insert(length_offset);
-            consumed_references[other->target].insert(other->offset);
-            verified = true;
+            if (matches(elf.bytes, offset, pattern) && elf.function_contains(address, pattern.size(), "warp_api_client")) {
+                const auto other_offset = offset + (delta == 0 ? 11 : 0);
+                const auto other = std::find_if(elf.leas.begin(), elf.leas.end(), [&](const Lea& lea) { return lea.offset == other_offset; });
+                if (other != elf.leas.end() && verify_array(*other, 8)) {
+                    verified = true;
+                    break;
+                }
+            }
+            const auto length_offset = offset + (delta == 0 ? 11 : 0);
+            const auto length_lea = std::find_if(elf.leas.begin(), elf.leas.end(), [&](const Lea& lea) { return lea.offset == length_offset; });
+            if (length_lea == elf.leas.end() || length_lea->target == pointer_array) continue;
+            if (matches(elf.bytes, offset, packed_pointer_first) &&
+                elf.function_contains(address, packed_pointer_first.size(), "warp_api_client") &&
+                verify_array(*length_lea, 1)) {
+                verified = true;
+                break;
+            }
+            if (matches(elf.bytes, offset, packed_lengths_first) &&
+                elf.function_contains(address, packed_lengths_first.size(), "warp_api_client") &&
+                verify_array(*length_lea, 1)) {
+                verified = true;
+                break;
+            }
         }
         if (!verified) fail("unrecognized registration array indexing instructions");
     }
@@ -456,22 +483,27 @@ bool is_pointer_array(const Elf& elf, std::uint64_t address, const std::array<Ho
 
 std::set<std::uint64_t> api_code_lengths(const Elf& elf, const Host& host) {
     const auto refs = references(elf, host.address);
-    if (refs.size() != 2) fail("expected two direct API hostname references");
+    if (refs.empty() || refs.size() > 2) fail("unexpected number of direct API hostname references");
     std::set<std::uint64_t> offsets;
     const auto length = static_cast<int>(host.text.size());
     for (const auto& ref : refs) {
         const std::vector<int> before{0x41,0xbc,length,0,0,0,0x48,0x8d,0x1d,-1,-1,-1,-1};
         const std::vector<int> after{0x48,0x8d,0x2d,-1,-1,-1,-1,0x41,0xbc,length,0,0,0};
+        const std::vector<int> packed{0x4c,0x8d,0x2d,-1,-1,-1,-1,0x41,0xbc,length,0,0,0};
         if (ref.offset >= 6 && ref.address >= 6 && matches(elf.bytes, ref.offset - 6, before) &&
             elf.function_contains(ref.address - 6, before.size(), "ApiEndpointConfig")) {
             offsets.insert(ref.offset - 4);
         } else if (matches(elf.bytes, ref.offset, after) &&
                    elf.function_contains(ref.address, after.size(), "get_client_inner")) {
             offsets.insert(ref.offset + 9);
+        } else if (matches(elf.bytes, ref.offset, packed) &&
+                   elf.function_contains(ref.address, packed.size(), "fetch_api_ips")) {
+            offsets.insert(ref.offset + 9);
         } else {
             fail("unrecognized API hostname/length instructions");
         }
     }
+    if (offsets.size() != refs.size()) fail("ambiguous API hostname length instructions");
     return offsets;
 }
 
@@ -507,6 +539,7 @@ void patch_registration(const Elf& elf, Bytes& result, const std::string& reques
         if (item.second.target == consumer.address) consumer_relocations.push_back(item.second);
     if (consumer_relocations.size() != 2) fail("expected two relocated registration hostname references");
     std::set<std::uint64_t> length_offsets;
+    std::set<LengthArray> length_arrays;
     unsigned fat_pointers = 0, pointer_arrays = 0;
     for (const auto& relocation : consumer_relocations) {
         const auto offset = elf.file_offset(relocation.address, 16);
@@ -519,10 +552,10 @@ void patch_registration(const Elf& elf, Bytes& result, const std::string& reques
         }
         if (!is_pointer_array(elf, relocation.address, found)) fail("unrecognized registration data reference");
         const auto paired = paired_lengths(elf, relocation.address, found);
-        length_offsets.insert(paired.begin(), paired.end());
+        length_arrays.insert(paired.begin(), paired.end());
         ++pointer_arrays;
     }
-    if (fat_pointers != 1 || pointer_arrays != 1 || length_offsets.size() != 2)
+    if (fat_pointers != 1 || pointer_arrays != 1 || length_offsets.size() != 1 || length_arrays.size() != 1)
         fail("unverified registration slice or separate length array");
 
     reject_extra_references(elf, {consumer}, replacement.size());
@@ -530,6 +563,9 @@ void patch_registration(const Elf& elf, Bytes& result, const std::string& reques
     if (!reuse) overwrite(result, consumer, replacement);
     for (const auto offset : immediate_offsets) put(result, offset, replacement.size(), 4);
     for (const auto offset : length_offsets) put(result, offset, replacement.size(), 8);
+    for (const auto& array : length_arrays)
+        for (std::size_t i = 0; i < found.size(); ++i)
+            put(result, array.first + array.second * i, replacement.size(), array.second);
     if (reuse) {
         for (const auto& ref : refs) repoint_lea(result, ref, target);
         for (const auto& ref : consumer_relocations) put(result, ref.entry_offset + 16, target, 8);
@@ -582,7 +618,8 @@ void patch_zero_trust(const Elf& elf, Bytes& result, const std::string& requeste
         overwrite(result, host, value);
         for (const auto offset : immediate_offsets) put(result, offset, value.size(), 4);
         put(result, fat_length, value.size(), 8);
-        for (const auto base : length_arrays) put(result, base + 8 * k, value.size(), 8);
+        for (const auto& array : length_arrays)
+            put(result, array.first + array.second * k, value.size(), array.second);
     }
 }
 
@@ -608,7 +645,7 @@ PatchResult patch_elf(const Bytes& data, const PatchOptions& options) {
         patch_registration(elf, result.bytes, *options.reg_api_host,
                            options.reg_zt_host ? &zt_dotted : nullptr);
     if (options.reg_zt_host) patch_zero_trust(elf, result.bytes, *options.reg_zt_host);
-    result.inspection.notes.push_back("Compiler layouts verified in Linux amd64 WARP 2026.8.2100.0 and 2026.8.2110.0; no tunnel connectivity test was performed.");
+    result.inspection.notes.push_back("Compiler layouts verified in Linux amd64 WARP 2026.8.2100.0, 2026.8.2110.0, and 2026.9.3927.0; no tunnel connectivity test was performed.");
     return result;
 }
 

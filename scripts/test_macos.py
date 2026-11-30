@@ -15,8 +15,8 @@ import zipfile
 
 from download import Package, download_package
 
-VERSION = "2026.8.2110.0"
-SHA256 = "cc654394ed16d3d0e3905eaa32dc2d7d97d1de0d29f455972087b0a6779588e7"
+VERSION = "2026.8.2115.0"
+SHA256 = "1b81c512e9ac1fa28c63f28ff031d2244c6a23fd8c8d500fae14f38938faea5d"
 RESOURCES = Path("/Applications/Cloudflare WARP.app/Contents/Resources")
 DAEMON = RESOURCES / "CloudflareWARP"
 CLI = RESOURCES / "warp-cli"

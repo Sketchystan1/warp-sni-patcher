@@ -694,7 +694,7 @@ Inspection summary(const std::vector<Slice> &ss) {
     for (const auto &s : ss)
         i.architectures.push_back(s.arch());
     i.notes = {
-        "Verified chained pointers and x86_64/arm64 compiler layouts from WARP 2026.8.2110.0.",
+        "Verified chained pointers and x86_64/arm64 compiler layouts from WARP 2026.8.2110.0 and 2026.8.2115.0.",
         "On macOS the patched daemon receives an ad-hoc signature, replacing Cloudflare's signing identity. "
         "Use the in-daemon tunnel; PacketTunnel's vendor certificate requirement is incompatible.",
         "Registration replacements over 25 bytes must match an existing devices/federal endpoint "

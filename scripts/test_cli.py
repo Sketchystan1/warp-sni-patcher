@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 
-def pe_fixture():
+def pe_fixture(compact_lengths=False):
     data = bytearray(0xA00)
     data[:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, 0x80)
@@ -58,16 +58,19 @@ def pe_fixture():
             va(offset),
             len(hostname),
         )
-    struct.pack_into(
-        "<QQQ", data, 0x580, *(len(host) for _, host in endpoints)
-    )
+    if compact_lengths:
+        data[0x590:0x598] = bytes(len(host) for _, host in endpoints).ljust(8, b"\0")
+    else:
+        struct.pack_into(
+            "<QQQ", data, 0x580, *(len(host) for _, host in endpoints)
+        )
     struct.pack_into(
         "<QQQ", data, 0x598, *(va(offset) for offset, _ in endpoints)
     )
     return bytes(data)
 
 
-def elf_fixture(extra_pointer=False):
+def elf_fixture(extra_pointer=False, compact_lengths=False):
     """Small ELF with relocated API pointers and a verified array load."""
     data = bytearray(0x1000)
     base = 0x400000
@@ -97,14 +100,25 @@ def elf_fixture(extra_pointer=False):
         data[offset:offset + 3] = b"\x48\x8d\x05"
         struct.pack_into("<i", data, offset + 3, target - offset - 7)
     data[0x207:0x20B] = b"\x48\x8b\x1c\xc8"
-    data[0x212:0x216] = b"\x4c\x8b\x3c\xc8"
+    if compact_lengths:
+        data[0x212:0x217] = b"\x44\x0f\xb6\x3c\x01"
+        for offset, target in ((0x2B0, 0x4C0), (0x2BB, 0x600)):
+            data[offset:offset + 3] = b"\x48\x8d\x05"
+            struct.pack_into("<i", data, offset + 3, target - offset - 7)
+        data[0x2B7:0x2BB] = b"\x0f\xb6\x1c\x01"
+        data[0x2C2:0x2C6] = b"\x4c\x8b\x3c\xc8"
+    else:
+        data[0x212:0x216] = b"\x4c\x8b\x3c\xc8"
     for index, (offset, host) in enumerate((
         (0x400, b"api.cloudflareclient.com."),
         (0x440, b"api.devices.cloudflare.com."),
         (0x480, b"api.devices.fed.cloudflare.com."),
     )):
         data[offset:offset + len(host)] = host
-        struct.pack_into("<Q", data, 0x4C0 + 8 * index, len(host))
+        if compact_lengths:
+            data[0x4C0 + index] = len(host)
+        else:
+            struct.pack_into("<Q", data, 0x4C0 + 8 * index, len(host))
         struct.pack_into("<Q", data, 0x600 + 8 * index, base + offset)
         struct.pack_into("<QQQ", data, 0x800 + 24 * index, base + 0x600 + 8 * index, 8, base + offset)
         fat = 0x640 + 24 * index
@@ -360,6 +374,33 @@ class PatcherTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), original)
 
     @unittest.skipUnless(os.name == "nt", "Windows PE tests")
+    def test_pe_compact_registration_lengths(self):
+        for valid_lengths in (True, False):
+            with self.subTest(valid_lengths=valid_lengths), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "warp-svc.exe"
+                original = bytearray(pe_fixture(compact_lengths=True))
+                if not valid_lengths:
+                    original[0x591] -= 1
+                original = bytes(original)
+                target.write_bytes(original)
+                args = ["--reg-api", "registration.example", "--zt-api", "zt.example.com"]
+
+                if not valid_lengths:
+                    self.run_cli("patch", "--target", target, *args, expected=1)
+                    self.assertEqual(target.read_bytes(), original)
+                    self.assertFalse(Path(str(target) + ".bak").exists())
+                    continue
+
+                self.run_cli("patch", "--target", target, *args)
+                patched = target.read_bytes()
+                self.assertEqual(patched[0x300:0x300 + 21], b"registration.example.")
+                self.assertEqual(patched[0x380:0x380 + 15], b"zt.example.com.")
+                self.assertEqual(patched[0x400:0x400 + 15], b"zt.example.com.")
+                self.assertEqual(patched[0x590:0x593], bytes((21, 15, 15)))
+                self.run_cli("restore", "--target", target)
+                self.assertEqual(target.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PE tests")
     def test_pe_zero_trust_repatch_preserves_backup(self):
         for hostname in ("api.devices.cloudflare.com", "api.devices.fed.cloudflare.com"):
             with self.subTest(hostname=hostname), tempfile.TemporaryDirectory() as tmp:
@@ -416,6 +457,27 @@ class PatcherTests(unittest.TestCase):
                 self.assertEqual(Path(str(target) + ".bak").read_bytes(), original)
                 self.run_cli("restore", "--target", target)
                 self.assertEqual(target.read_bytes(), original)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux ELF tests")
+    def test_elf_compact_api_lengths_patch_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "warp-svc"
+            original = elf_fixture(compact_lengths=True)
+            expected = bytearray(original)
+            replacement = (b"reg.example.com.", b"zt.example.com.", b"zt.example.com.")
+            for index, (offset, value) in enumerate(zip((0x400, 0x440, 0x480), replacement)):
+                expected[offset:offset + len(value)] = value
+                struct.pack_into("<Q", expected, 0x650 + 24 * index, len(value))
+                expected[0x4C0 + index] = len(value)
+                struct.pack_into("<I", expected, 0x222 + 0x30 * index, len(value))
+                struct.pack_into("<I", expected, 0x239 + 0x30 * index, len(value))
+            target.write_bytes(original)
+            self.run_cli("patch", "--target", target, "--reg-api", "reg.example.com", "--zt-api", "zt.example.com")
+            self.assertEqual(target.read_bytes(), bytes(expected))
+            self.assertEqual(Path(str(target) + ".bak").read_bytes(), original)
+            self.run_cli("restore", "--target", target)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertFalse(Path(str(target) + ".bak").exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux ELF tests")
     def test_elf_zero_trust_unverified_pointer_rejected(self):
