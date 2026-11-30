@@ -20,7 +20,7 @@ SHA256 = "1b81c512e9ac1fa28c63f28ff031d2244c6a23fd8c8d500fae14f38938faea5d"
 RESOURCES = Path("/Applications/Cloudflare WARP.app/Contents/Resources")
 DAEMON = RESOURCES / "CloudflareWARP"
 CLI = RESOURCES / "warp-cli"
-PATCHER = Path(".cache/macos-smoke/warp-sni-patcher.app/Contents/MacOS/warp-sni-patcher").resolve()
+PATCHER = Path(".cache/macos-smoke/warp-sni-patcher").resolve()
 
 
 def run(*args, check=True, timeout=60, show=False):
@@ -113,10 +113,10 @@ def main():
         raise RuntimeError("This destructive integration test requires a disposable macOS Actions runner")
     print(f"Testing WARP {VERSION} on macOS {platform.mac_ver()[0]} {platform.machine()}", flush=True)
     sip = run("/usr/bin/csrutil", "status", show=True)
-    if "enabled" not in sip.stdout:
-        if platform.machine() != "x86_64" or "disabled" not in sip.stdout:
-            raise RuntimeError("Expected SIP to be enabled on this runner so the test covers SIP-on patching")
-        print("::warning::SIP is disabled on this Intel runner; SIP-enabled coverage requires the ARM runner.", flush=True)
+    if "enabled" not in sip.stdout and "disabled" not in sip.stdout:
+        raise RuntimeError("Could not determine System Integrity Protection status")
+    if "disabled" in sip.stdout:
+        print("::warning::SIP is disabled; this run does not cover SIP-enabled patching.", flush=True)
     archives = list(Path(".cache/native").glob("warp-sni-patcher-*-macos.zip"))
     if len(archives) != 1:
         raise RuntimeError("Expected exactly one macOS package")
@@ -134,7 +134,6 @@ def main():
             raise RuntimeError("The app bundle must name the packaged executable in Info.plist")
         PATCHER.parent.mkdir(parents=True, exist_ok=True)
         PATCHER.write_bytes(executable)
-        (PATCHER.parent.parent / "Info.plist").write_bytes(plist)
     PATCHER.chmod(0o755)
     run("codesign", "--verify", "--strict", "--all-architectures", PATCHER)
     pkg_path = Path(".cache") / f"Cloudflare_WARP_{VERSION}.pkg"

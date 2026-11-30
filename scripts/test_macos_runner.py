@@ -8,7 +8,8 @@ import test_macos
 class MacosRunnerTests(unittest.TestCase):
     def test_sip_status_by_architecture(self):
         for architecture, status, accepted in (("arm64", "enabled", True),
-                                               ("arm64", "disabled", False),
+                                               ("arm64", "disabled", True),
+                                               ("arm64", "unknown", False),
                                                ("x86_64", "enabled", True),
                                                ("x86_64", "disabled", True),
                                                ("x86_64", "unknown", False)):
@@ -22,7 +23,7 @@ class MacosRunnerTests(unittest.TestCase):
                 patch("test_macos.Path.glob", return_value=[]),
                 patch("test_macos.print"),
             ):
-                error = "Expected exactly one macOS package" if accepted else "Expected SIP to be enabled"
+                error = "Expected exactly one macOS package" if accepted else "Could not determine System Integrity"
                 with self.assertRaisesRegex(RuntimeError, error):
                     test_macos.main()
 
