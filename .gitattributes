@@ -1,5 +1,7 @@
 *.sh text eol=lf
 *.py text eol=lf
-*.cpp text eol=lf
-*.hpp text eol=lf
-*.cmake text eol=lf
+*.cs text eol=lf
+*.csproj text eol=lf
+*.props text eol=lf
+*.slnx text eol=lf
+*.plist text eol=lf

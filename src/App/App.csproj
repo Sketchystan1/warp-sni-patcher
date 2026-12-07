@@ -1,0 +1,85 @@
+<Project>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+  <PropertyGroup>
+    <!-- Select another backend explicitly when cross-building, e.g. -p:DesktopPlatform=linux. -->
+    <DesktopPlatform Condition="'$(DesktopPlatform)' == '' and $([MSBuild]::IsOSPlatform('windows'))">windows</DesktopPlatform>
+    <DesktopPlatform Condition="'$(DesktopPlatform)' == '' and $([MSBuild]::IsOSPlatform('osx'))">macos</DesktopPlatform>
+    <DesktopPlatform Condition="'$(DesktopPlatform)' == ''">linux</DesktopPlatform>
+    <TargetFramework Condition="'$(DesktopPlatform)' == 'windows'">net11.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework Condition="'$(DesktopPlatform)' == 'macos'">net11.0-macos</TargetFramework>
+    <TargetFramework Condition="'$(DesktopPlatform)' == 'linux'">net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>WarpPatcher.Maui</RootNamespace>
+    <AssemblyName>warp-sni-patcher</AssemblyName>
+    <ApplicationTitle>WARP SNI Patcher</ApplicationTitle>
+    <ApplicationId>org.warpsnipatcher.desktop</ApplicationId>
+    <ApplicationDisplayVersion>1.3.1</ApplicationDisplayVersion>
+    <ApplicationVersion>1</ApplicationVersion>
+    <MauiVersion>11.0.10</MauiVersion>
+    <MauiLabsVersion>0.1.0-preview.16.26575.3</MauiLabsVersion>
+    <UseMaui Condition="'$(DesktopPlatform)' != 'linux'">true</UseMaui>
+    <SingleProject Condition="'$(DesktopPlatform)' != 'linux'">true</SingleProject>
+    <MauiStrictXamlCompilation>true</MauiStrictXamlCompilation>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- The shared UI is C#; only WinUI's ApplicationDefinition uses XAML. -->
+    <EnableDefaultXamlItems>false</EnableDefaultXamlItems>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(DesktopPlatform)' == 'windows'">
+    <OutputType>WinExe</OutputType>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <ApplicationIcon>../../resources/app.ico</ApplicationIcon>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <!-- A neutral PRI name keeps WinUI working when a downloaded EXE is renamed. -->
+    <ProjectPriFileName>resources.pri</ProjectPriFileName>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(DesktopPlatform)' == 'linux'">
+    <DefineConstants>$(DefineConstants);LINUX_GTK</DefineConstants>
+    <!-- The experimental GTK handlers use reflection. -->
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(DesktopPlatform)' == 'macos'">
+    <DefineConstants>$(DefineConstants);MACOS_APPKIT</DefineConstants>
+    <SupportedOSPlatformVersion>14.0</SupportedOSPlatformVersion>
+    <ApplicationManifest>Platforms/MacOS/Info.plist</ApplicationManifest>
+    <CodesignEntitlements>Platforms/MacOS/Entitlements.plist</CodesignEntitlements>
+    <RuntimeIdentifiers Condition="'$(MacUniversal)' == 'true'">osx-x64;osx-arm64</RuntimeIdentifiers>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <ProjectReference Include="../Core/Core.csproj" />
+    <PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(DesktopPlatform)' == 'windows'">
+    <Compile Include="Platforms/Windows/*.cs" />
+    <!-- Exclude unused SDK features through NuGet, including their registrations. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.AI" Version="[2.5.5]" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Search" Version="[2.5.5]" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Widgets" Version="[2.0.5]" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.ML" Version="[2.1.94]" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.Windows.AI.MachineLearning" Version="[2.1.74]" ExcludeAssets="all" />
+    <PackageReference Include="System.Numerics.Tensors" Version="[9.0.0]" ExcludeAssets="all" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(DesktopPlatform)' == 'linux'">
+    <Compile Include="Platforms/Linux/*.cs" />
+    <PackageReference Include="Microsoft.Maui.Platforms.Linux.Gtk4" Version="$(MauiLabsVersion)" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(DesktopPlatform)' == 'macos'">
+    <Compile Include="Platforms/MacOS/*.cs" />
+    <PackageReference Include="Microsoft.Maui.Platforms.MacOS" Version="$(MauiLabsVersion)" />
+    <PackageReference Include="Microsoft.Maui.Platforms.MacOS.Essentials" Version="$(MauiLabsVersion)" />
+  </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+  <!-- Apple imports its targets through the SDK, so portable overrides must follow it. -->
+  <Import Project="Platforms/MacOS/OsxCross.targets" Condition="'$(OsxCross)' == 'true' and '$(DesktopPlatform)' == 'macos'" />
+</Project>

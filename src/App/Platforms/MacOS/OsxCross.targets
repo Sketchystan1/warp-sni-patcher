@@ -1,0 +1,64 @@
+<Project>
+  <!-- LLD can strip the primary entry behind NativeAOT's same-address Intel
+       GC aliases (N_ALT_ENTRY), redirecting assignments to the next helper.
+       Keep both primary bodies while retaining dead stripping elsewhere. -->
+  <ItemGroup Condition="'$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
+    <LinkerArgument Include="-Wl,-u,_RhpAssignRefESI" />
+    <LinkerArgument Include="-Wl,-u,_RhpCheckedAssignRefESI" />
+  </ItemGroup>
+
+  <!-- The builder supplies metadata read from the genuine exported Apple SDK.
+       Native compilation still uses Apple's registrar and real OSXCross tools. -->
+  <Target Name="_DetectSdkLocations" DependsOnTargets="_DetectBuildType;_ComputeTargetArchitectures;_ComputeTargetFrameworkMoniker">
+    <Error Condition="!$([MSBuild]::IsOSPlatform('linux'))" Text="OSXCross builds must run on Linux or WSL." />
+    <Error Condition="'$(OsxCrossRoot)' == '' or '$(OsxCrossSdkRoot)' == '' or '$(OsxCrossSdkVersion)' == ''"
+           Text="Use scripts/build.py for OSXCross builds; the toolchain and genuine SDK metadata are required." />
+    <Error Condition="!Exists('$(OsxCrossSdkRoot)/SDKSettings.json')"
+           Text="The configured OSXCross SDK must contain its original SDKSettings.json." />
+    <PropertyGroup>
+      <_SdkVersion>$(OsxCrossSdkVersion)</_SdkVersion>
+      <_SdkRoot>$(OsxCrossSdkRoot)</_SdkRoot>
+      <_SdkDevPath>$(OsxCrossRoot)</_SdkDevPath>
+      <_SdkPlatform>MacOSX</_SdkPlatform>
+      <!-- No Xcode installation is involved. SDK availability checks remain active. -->
+      <_XcodeVersion>0.0</_XcodeVersion>
+    </PropertyGroup>
+  </Target>
+
+  <!-- NativeAOT's local x64 EH anchors may lie inside FDEs. Preserve their
+       relocation expressions while moving them to boundaries accepted by LLD.
+       Keep the original object for Apple's symbol/registrar analysis. -->
+  <Target Name="_NormalizeOsxCrossUnwind" BeforeTargets="_ComputeLinkNativeExecutableInputs"
+          DependsOnTargets="_CompileNativeExecutable"
+          Condition="'$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
+    <Error Condition="'$(NativeObject)' == '' or !Exists('$(NativeObject)')"
+           Text="NativeAOT must produce its x64 object before OSXCross unwind normalization." />
+    <Exec Command="python3 -B &quot;$(MSBuildProjectDirectory)/../../scripts/macos.py&quot; --normalize-eh &quot;$(NativeObject)&quot; &quot;$(NativeObject).lld.o&quot;" />
+    <ItemGroup>
+      <_NativeExecutableObjectFiles Remove="$(NativeObject)" />
+      <_NativeExecutableObjectFiles Include="$(NativeObject).lld.o" />
+      <FileWrites Include="$(NativeObject).lld.o" />
+    </ItemGroup>
+  </Target>
+
+  <!-- The helper merges the source Info.plist with the project's bundle defaults. -->
+  <Target Name="_CompileAppManifest" DependsOnTargets="$(_CompileAppManifestDependsOn)">
+    <Error Condition="'$(OsxCrossAppManifest)' == '' or !Exists('$(OsxCrossAppManifest)')"
+           Text="The OSXCross builder must supply a merged application manifest." />
+    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_TemporaryAppManifest)'))" />
+    <Copy SourceFiles="$(OsxCrossAppManifest)" DestinationFiles="$(_TemporaryAppManifest)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- Apple's SmartCopy P/Invokes macOS libc; ordinary Copy handles our resources. -->
+  <Target Name="_CopyResourcesToBundle" DependsOnTargets="_ComputeBundleResourceOutputPaths"
+          Condition="'$(_CanOutputAppBundle)' == 'true'"
+          Inputs="@(_BundleResourceWithOutputPath)"
+          Outputs="@(_BundleResourceWithOutputPath -> '%(OutputPath)')">
+    <Copy SourceFiles="@(_BundleResourceWithOutputPath)"
+          DestinationFiles="@(_BundleResourceWithOutputPath -> '%(OutputPath)')" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- Spotlight registers the temporary build on the host, without changing
+       the app bundle. Linux has no Spotlight service to notify. -->
+  <Target Name="_NotifySpotlight" />
+</Project>

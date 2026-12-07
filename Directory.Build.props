@@ -1,0 +1,21 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Version>1.3.1</Version>
+    <Authors>WARP SNI Patcher contributors</Authors>
+    <Product>WARP SNI Patcher</Product>
+    <Description>Change and restore Cloudflare WARP hostnames.</Description>
+    <Deterministic>true</Deterministic>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+    <PublishReadyToRun>false</PublishReadyToRun>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <NuGetAudit>true</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'App'">
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)resources/notices.txt" LogicalName="WarpPatcher.Licenses.Notices.txt" />
+  </ItemGroup>
+</Project>

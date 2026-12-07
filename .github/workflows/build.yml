@@ -1,23 +1,31 @@
-name: Build, test, and release
+name: Build and test MAUI desktop
 
 on:
   push:
     branches: ['**']
     tags: ['v*']
   pull_request:
-    branches: [master, main]
+    branches: [master, main, csharp-maui-port]
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag matching the latest changelog version (blank uses that version)'
+        description: Tag matching the latest changelog version
         type: string
         required: false
       draft:
-        description: 'Create a draft release'
+        description: Create a draft release
         type: boolean
         default: false
       prerelease:
-        description: 'Mark as a prerelease'
+        description: Mark as a prerelease
+        type: boolean
+        default: false
+      export_macos_sdk:
+        description: Export the matching Xcode SDK for an OSXCross toolchain
+        type: boolean
+        default: false
+      osxcross:
+        description: Build AppKit on Linux with OSXCross and test the result on a Mac
         type: boolean
         default: false
 
@@ -25,10 +33,40 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: maui-${{ github.ref }}-${{ inputs.osxcross && 'osxcross' || inputs.export_macos_sdk && 'sdk' || 'native' }}
+  cancel-in-progress: true
 
 jobs:
+  osxcross-sdk:
+    if: github.event_name == 'workflow_dispatch' && (inputs.export_macos_sdk || inputs.osxcross)
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - name: Export the actual macOS SDK
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, tarfile
+          sdk = pathlib.Path(subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()).resolve()
+          version = str(json.loads((sdk / "SDKSettings.json").read_text())["Version"])
+          if version != "27.2":
+              raise SystemExit("Expected the genuine macOS 27.2 SDK, found " + version)
+          print("Exporting macOS " + version + " from " + str(sdk), flush=True)
+          # Xcode may use MacOSX.sdk on disk; OSXCross requires a versioned
+          # archive root. Keep all SDK files, metadata, modes, and symlinks.
+          with tarfile.open(pathlib.Path(os.environ["RUNNER_TEMP"]) / "macos-sdk-27.2.tar.gz", "w:gz", compresslevel=6) as package:
+              package.add(sdk, arcname="MacOSX27.2.sdk")
+          PY
+          cd "$RUNNER_TEMP"
+          shasum -a 256 macos-sdk-27.2.tar.gz > macos-sdk-27.2.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osxcross-macos-sdk-27.2
+          path: ${{ runner.temp }}/macos-sdk-27.2.tar.gz*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   plan:
     if: >-
       github.event_name != 'pull_request' &&
@@ -48,32 +86,93 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Validate version and prepare release notes
+      - name: Prepare release notes
         id: version
         env:
           REQUESTED_TAG: ${{ inputs.tag_name }}
           REQUESTED_PRERELEASE: ${{ inputs.prerelease }}
-        run: python scripts/prepare_release.py
+        run: python scripts/release.py
       - uses: actions/upload-artifact@v4
         if: steps.version.outputs.should_release == 'true'
         with:
           name: release-notes
           path: release_notes.md
           if-no-files-found: error
-          retention-days: 14
 
   build:
-    name: ${{ matrix.platform }}
+    if: github.event_name != 'workflow_dispatch' || (!inputs.export_macos_sdk && !inputs.osxcross)
+    name: MAUI ${{ matrix.platform }} ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: windows-latest, platform: windows}
-          - {os: ubuntu-22.04, platform: linux}
-          - {os: macos-15, platform: macos}
-          - {os: macos-15-intel, platform: macos-intel}
+          - {os: windows-latest, platform: windows, arch: x64}
+          - {os: ubuntu-24.04, platform: linux, arch: x64}
+          - {os: xcode-27, platform: macos, arch: universal}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Windows MAUI workload
+        if: runner.os == 'Windows'
+        run: dotnet workload install maui-windows
+      - name: Install AppKit macOS workload
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+          xcodebuild -version
+          dotnet workload install macos maui
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-1 xvfb xdotool
+      - name: Test managed patching and transactions
+        run: dotnet run --project tests -c Release
+      - name: Test release and application archives
+        run: python -B -m unittest discover -s tests -p test_release.py
+      - name: Build single-file desktop app
+        if: runner.os != 'macOS'
+        run: python scripts/build.py --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --details
+      - name: Build universal Mac app ZIP and disk image
+        if: runner.os == 'macOS'
+        run: python scripts/build.py --platform macos --details
+      - name: Test packaged CLI
+        if: runner.os != 'macOS'
+        run: python tests/test_cli.py
+      - name: Test packaged Windows GUI
+        if: runner.os == 'Windows'
+        run: ./tests/windows.ps1 -Executable (Get-ChildItem .cache/build/details/*windows-x64.exe).FullName
+      - name: Test packaged Linux GUI
+        if: runner.os == 'Linux'
+        env:
+          GSK_RENDERER: cairo
+          GTK_A11Y: none
+        run: xvfb-run -a python tests/test_linux.py build/*linux-x64.zip
+      - name: Test packaged Mac GUI and CLI
+        if: runner.os == 'macOS'
+        run: python tests/test_macos.py .cache/build/details/*macos-universal.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maui-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            .cache/build/details/*
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  osxcross:
+    if: github.event_name == 'workflow_dispatch' && inputs.osxcross
+    needs: osxcross-sdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,42 +180,76 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Linux GUI dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfltk1.3-dev libxcursor-dev libxfixes-dev libxft-dev libxinerama-dev xvfb xdotool
-      - name: Build and test universal macOS package
-        if: runner.os == 'macOS'
-        run: python scripts/build_all.py --macos
-      - name: Configure
-        if: runner.os != 'macOS'
-        run: cmake -S . -B .cache/native -DCMAKE_BUILD_TYPE=MinSizeRel
-      - name: Build
-        if: runner.os != 'macOS'
-        run: cmake --build .cache/native --config MinSizeRel --parallel
-      - name: Test
-        if: runner.os != 'macOS'
-        run: ctest --test-dir .cache/native -C MinSizeRel --output-on-failure
-      - name: Package
-        if: runner.os != 'macOS'
-        run: cmake --build .cache/native --config MinSizeRel --target package
-      - name: Test packaged Linux application
-        if: runner.os == 'Linux'
-        run: xvfb-run -a python scripts/test_linux.py .cache/native/warp-sni-patcher-*-linux.tar.gz
-      - name: Test installed macOS WARP
-        if: runner.os == 'macOS'
-        timeout-minutes: 12
-        run: python scripts/test_macos.py
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform != 'macos-intel'
+      - name: Test application archives and NativeAOT unwind compatibility
+        run: |
+          python -B -m unittest discover -s tests -p test_release.py
+          python -B -m unittest discover -s tests -p test_macos.py
+      - uses: actions/download-artifact@v4
         with:
-          name: packages-${{ matrix.platform }}
-          path: |
-            .cache/native/warp-sni-patcher-*.zip
-            .cache/native/warp-sni-patcher-*.tar.gz
+          name: osxcross-macos-sdk-27.2
+          path: ${{ runner.temp }}/apple-sdk
+      - name: Install the pinned LLVM 23 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg build-essential cmake git python3 patch xz-utils bzip2 cpio zlib1g-dev hfsprogs
+          curl --fail --location --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm-snapshot.asc"
+          printf '%s  %s\n' '8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d' "$RUNNER_TEMP/llvm-snapshot.asc" | sha256sum -c -
+          gpg --batch --dearmor --output "$RUNNER_TEMP/llvm-snapshot.gpg" "$RUNNER_TEMP/llvm-snapshot.asc"
+          sudo install -m 0644 "$RUNNER_TEMP/llvm-snapshot.gpg" /usr/share/keyrings/llvm-snapshot.gpg
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update
+          llvm_version='1:23.1.8~++20261201074025+07d1eed783f3-1~exp1~20261201194036.104'
+          sudo apt-get install -y --no-install-recommends "clang-23=$llvm_version" "lld-23=$llvm_version" "llvm-23=$llvm_version"
+          echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
+      - name: Build the pinned OSXCross toolchain
+        run: |
+          cd "$RUNNER_TEMP/apple-sdk"
+          sha256sum -c macos-sdk-27.2.tar.gz.sha256
+          git init "$RUNNER_TEMP/osxcross-source"
+          cd "$RUNNER_TEMP/osxcross-source"
+          git remote add origin https://github.com/tpoechtrager/osxcross.git
+          git fetch --depth=1 origin e713090b7f4d012a332217a4e8298aec03eacfe2
+          git checkout --detach FETCH_HEAD
+          cp "$RUNNER_TEMP/apple-sdk/macos-sdk-27.2.tar.gz" tarballs/MacOSX27.2.sdk.tar.gz
+          clang --version
+          ld64.lld --version
+          UNATTENDED=1 BUILD_FLAVOR=llvm ENABLE_REPLACEMENT_LIPO=1 SDK_VERSION=27.2 ENABLE_ARCHS='x86_64 arm64' DEFAULT_DEPLOYMENT_TARGET=14.0 TARGET_DIR="$RUNNER_TEMP/osxcross" JOBS=2 CC=clang-23 CXX=clang++-23 ./build.sh
+      - name: Cross-build the universal AppKit ZIP and disk image
+        env:
+          OSXCROSS_ROOT: ${{ runner.temp }}/osxcross
+          OSXCROSS_SDKROOT: ${{ runner.temp }}/osxcross/SDK/MacOSX27.2.sdk
+          WARP_MAC_CACHE: ${{ runner.temp }}/warp-macos
+        run: python scripts/build.py --platform macos --jobs 2 --details
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osxcross-macos-universal
+          path: .cache/build/details/*
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+  verify-osxcross:
+    needs: osxcross
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: osxcross-macos-universal
+          path: .cache/build/details
+      - name: Verify ZIP extraction, Apple signatures, supported architectures, fixtures, and GUI
+        run: python tests/test_macos.py .cache/build/details/*macos-universal.dmg
 
   publish:
     needs: [plan, build]
@@ -130,7 +263,7 @@ jobs:
         with:
           merge-multiple: true
           path: artifacts
-      - name: Publish release
+      - name: Publish verified desktop packages
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
@@ -142,4 +275,8 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             artifacts/*.zip
-            artifacts/*.tar.gz
+            artifacts/*.json
+            artifacts/*.sha256
+            artifacts/*.exe
+            artifacts/*.dmg
+            artifacts/*linux-x64
